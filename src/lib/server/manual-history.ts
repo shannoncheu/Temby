@@ -169,7 +169,7 @@ async function commitRemote(intent:ManualHistoryIntent,value:unknown,lease:Date|
   await tx.watchEvent.upsert({where:{id:row.event.id},create:{...row.event,ownerId:intent.ownerId},update:row.event});
   await tx.manualHistoryIntent.update({where:{id:intent.id},data:{status:'confirmed',remoteEventId:row.event.id,confirmedAt:new Date(),errorCode:intent.sentAt?null:'ALREADY_EXISTS',leaseExpiresAt:null}});
   // Preserve lastReconciledAt; clear stale pagination checkpoints and schedule an incremental check.
-  await tx.syncState.update({where:{ownerId:intent.ownerId},data:{lastCheckedAt:null,runId:null,completedPage:0,completedCount:0,expectedCount:null,mode:'recent',errorCode:null,status:'pending'}});
+  await tx.syncState.update({where:{ownerId:intent.ownerId},data:{lastCheckedAt:null,runId:null,completedPage:0,completedCount:0,expectedCount:null,mode:'recent',errorCode:null,status:'pending',dataVersion:{increment:1}}});
  });
 }
 // The only business POST. There is no caller-controlled URL, method, collection or arbitrary payload.

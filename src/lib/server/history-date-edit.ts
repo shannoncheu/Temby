@@ -106,6 +106,7 @@ async function commit(op:HistoryDateEdit,item:HistoryDateEditItem,raw:unknown,le
    await tx.manualHistoryIntent.updateMany({where:{ownerId:op.ownerId,remoteEventId:item.oldEventId},data:{status:'superseded',errorCode:'DATE_CHANGED',remoteEventId:row.event.id}});
   }
   await tx.historyDateEditItem.update({where:{id:item.id},data:{status:'confirmed',newEventId:row.event.id,errorCode:null}});
+  await tx.syncState.updateMany({where:{ownerId:op.ownerId},data:{dataVersion:{increment:1}}});
  });
 }
 async function assertWriteConsent(op:HistoryDateEdit,lease:{current:Date}){

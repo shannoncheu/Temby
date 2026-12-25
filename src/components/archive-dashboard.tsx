@@ -69,20 +69,24 @@ const pageCopy: Record<string, { title: string; subtitle: string }> = {
 };
 
 const monthNames = Array.from({ length: 12 }, (_, i) => `${i + 1}月`);
+const POSTER_BATCH = 48;
 
 function readableDate(key: string) {
   return `${Number(key.slice(0, 4))}年${Number(key.slice(5, 7))}月${Number(key.slice(8, 10))}日`;
 }
 
 const uiFormatters = new Map<string, Intl.DateTimeFormat>();
-function uiFormatter(timeZone: string, kind: 'time' | 'weekday') {
+function uiFormatter(timeZone: string, kind: 'time' | 'weekday' | 'hour') {
   const key = timeZone + ':' + kind;
   let formatter = uiFormatters.get(key);
   if (!formatter) {
-    formatter = new Intl.DateTimeFormat(
-      'zh-CN',
-      kind === 'time' ? { timeZone, hour: '2-digit', minute: '2-digit', hour12: false } : { timeZone, weekday: 'long' }
-    );
+    formatter =
+      kind === 'hour'
+        ? new Intl.DateTimeFormat('en-US', { timeZone, hour: 'numeric', hour12: false })
+        : new Intl.DateTimeFormat(
+            'zh-CN',
+            kind === 'time' ? { timeZone, hour: '2-digit', minute: '2-digit', hour12: false } : { timeZone, weekday: 'long' }
+          );
     if (uiFormatters.size >= 16) uiFormatters.delete(uiFormatters.keys().next().value!);
     uiFormatters.set(key, formatter);
   }
@@ -112,12 +116,20 @@ function shortDay(iso: string | null, tz: string, refYear: number) {
 }
 
 function greetingFor(tz: string) {
-  const hour = Number(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hour12: false }).format(new Date())) % 24;
+  const hour = Number(uiFormatter(tz, 'hour').format(new Date())) % 24;
   if (hour < 5) return '夜深了';
   if (hour < 11) return '早上好';
   if (hour < 14) return '中午好';
   if (hour < 18) return '下午好';
   return '晚上好';
+}
+
+function computeClock(tz: string) {
+  return {
+    tz,
+    todayKey: dateKey(new Date().toISOString(), tz),
+    greeting: greetingFor(tz),
+  };
 }
 
 export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) {
@@ -190,20 +202,27 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
   }
   const lookup = useMemo(() => new Map(works.map(w => [w.id, w])), [works]);
 
-  const [nowIso, setNowIso] = useState(() => new Date().toISOString());
-  const todayKey = dateKey(nowIso, timeZone);
+  const [clock, setClock] = useState(() => computeClock(initialData.owner.timezone));
+  const [posterLimit, setPosterLimit] = useState(POSTER_BATCH);
+  const posterSentinelRef = useRef<HTMLDivElement>(null);
+  const todayKey = clock.tz === timeZone ? clock.todayKey : dateKey(new Date().toISOString(), timeZone);
+  const greeting = clock.tz === timeZone ? clock.greeting : greetingFor(timeZone);
   const currentYear = Number(todayKey.slice(0, 4));
   const currentMonth = Number(todayKey.slice(5, 7)) - 1;
 
   useEffect(() => {
-    const tick = () => setNowIso(new Date().toISOString());
+    const tick = () => {
+      const next = computeClock(timeZone);
+      setClock(prev => (prev.tz === next.tz && prev.todayKey === next.todayKey && prev.greeting === next.greeting ? prev : next));
+    };
+    tick();
     const timer = setInterval(tick, 60000);
     document.addEventListener('visibilitychange', tick);
     return () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, []);
+  }, [timeZone]);
 
   useEffect(() => {
     if (!mobileNav) return;
@@ -743,42 +762,72 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
     () => events.filter(e => year === 'all' || (eventDayKeys.get(e.id) ?? 'unknown').startsWith(`${year}-`)),
     [events, year, eventDayKeys]
   );
-  const stats = useMemo(() => summarize(yearEvents, works, timeZone, eventDayKeys), [yearEvents, works, timeZone, eventDayKeys]);
-  const monthly = useMemo(() => monthBuckets(events, year === 'all' ? currentYear : year, timeZone, eventDayKeys), [events, year, currentYear, timeZone, eventDayKeys]);
+  const stats = useMemo(
+    () => (year === 'all' ? allStats : summarize(yearEvents, works, timeZone, eventDayKeys)),
+    [year, allStats, yearEvents, works, timeZone, eventDayKeys]
+  );
 
   const thisYearMonthly = useMemo(() => monthBuckets(events, currentYear, timeZone, eventDayKeys), [events, currentYear, timeZone, eventDayKeys]);
-  const prevYearMonthly = useMemo(() => monthBuckets(events, currentYear - 1, timeZone, eventDayKeys), [events, currentYear, timeZone, eventDayKeys]);
+  const monthly = useMemo(
+    () => (year === 'all' || year === currentYear ? thisYearMonthly : monthBuckets(events, year, timeZone, eventDayKeys)),
+    [events, year, currentYear, thisYearMonthly, timeZone, eventDayKeys]
+  );
   const thisMonthCount = thisYearMonthly[currentMonth] ?? 0;
-  const lastMonthCount = currentMonth > 0 ? thisYearMonthly[currentMonth - 1] : prevYearMonthly[11];
+  const lastMonthCount = useMemo(() => {
+    if (currentMonth > 0) return thisYearMonthly[currentMonth - 1];
+    const prevPrefix = `${currentYear - 1}-12`;
+    let count = 0;
+    for (let i = 0; i < events.length; i++) {
+      if ((eventDayKeys.get(events[i].id) ?? 'unknown').startsWith(prevPrefix)) count++;
+    }
+    return count;
+  }, [currentMonth, thisYearMonthly, events, currentYear, eventDayKeys]);
   const monthDelta = thisMonthCount - lastMonthCount;
   const monthDeltaText = monthDelta > 0 ? `较上月 +${monthDelta}` : monthDelta < 0 ? `较上月 ${monthDelta}` : '与上月持平';
   const thisYearStats = useMemo(
-    () => summarize(events.filter(e => (eventDayKeys.get(e.id) ?? 'unknown').startsWith(`${currentYear}-`)), works, timeZone, eventDayKeys),
-    [events, works, currentYear, timeZone, eventDayKeys]
+    () =>
+      year === currentYear
+        ? stats
+        : summarize(
+            events.filter(e => (eventDayKeys.get(e.id) ?? 'unknown').startsWith(`${currentYear}-`)),
+            works,
+            timeZone,
+            eventDayKeys
+          ),
+    [year, currentYear, stats, events, works, timeZone, eventDayKeys]
   );
 
-  const visibleEvents = useMemo(
-    () =>
-      filterTimelineEvents(yearEvents, lookup, eventDayKeys, {
-        filter,
-        query: deferredQuery,
-        fromDate,
-        toDate,
-        historyOrder,
-      }),
-    [yearEvents, filter, deferredQuery, lookup, eventDayKeys, fromDate, toDate, historyOrder]
-  );
-  const homeTimelineEvents = useMemo(
-    () =>
-      filterTimelineEvents(events, lookup, eventDayKeys, {
-        filter,
-        query: '',
-        fromDate: '',
-        toDate: '',
-        historyOrder: 'desc',
-      }),
-    [events, filter, lookup, eventDayKeys]
-  );
+  const isHome = section === '首页';
+  const isLibrary = section === '电影' || section === '剧集';
+
+  const visibleEvents = useMemo(() => {
+    if (section !== '观影历史' && section !== '搜索') return [];
+    return filterTimelineEvents(yearEvents, lookup, eventDayKeys, {
+      filter,
+      query: deferredQuery,
+      fromDate,
+      toDate,
+      historyOrder,
+    });
+  }, [section, yearEvents, filter, deferredQuery, lookup, eventDayKeys, fromDate, toDate, historyOrder]);
+
+  const homeTimelineEvents = useMemo(() => {
+    if (!isHome) return [];
+    const top: WatchEvent[] = [];
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
+      const w = lookup.get(e.workId);
+      if (!w) continue;
+      if (filter !== '全部' && (filter === '电影' ? w.kind !== 'movie' : w.kind !== 'episode')) continue;
+      const key = e.watchedAt ?? '';
+      if (top.length === 6 && key <= (top[5].watchedAt ?? '')) continue;
+      let pos = top.length;
+      while (pos > 0 && key > (top[pos - 1].watchedAt ?? '')) pos--;
+      top.splice(pos, 0, e);
+      if (top.length > 6) top.pop();
+    }
+    return top;
+  }, [isHome, events, filter, lookup]);
 
   const recent = useMemo(() => {
     const ids = new Set<string>();
@@ -801,8 +850,6 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
     setLimit(12);
   };
 
-  const isHome = section === '首页';
-  const isLibrary = section === '电影' || section === '剧集';
   const watchIndex = useMemo(() => indexWatches(events), [events]);
   const activeSelectedWork = selectedWork ? lookup.get(selectedWork.id) ?? selectedWork : null;
   const workEvents = activeSelectedWork ? watchIndex.get(activeSelectedWork.id)?.events ?? [] : [];
@@ -811,23 +858,31 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
       ? computeShowProgress(activeSelectedWork, watchIndex.get(activeSelectedWork.id))
       : null;
   const ticketMovies = useMemo(() => {
+    if (section !== '影院票根') return [];
     const withStub: { work: Work; latest: string | null; count: number }[] = [];
     for (const w of works) {
       if (w.kind !== 'movie' || !w.ticketStub) continue;
       const entry = watchIndex.get(w.id);
       withStub.push({ work: w, latest: entry?.events[0]?.watchedAt ?? null, count: entry?.count ?? 0 });
     }
-    return withStub.sort((a, b) => (b.latest || '').localeCompare(a.latest || ''));
-  }, [works, watchIndex]);
+    return withStub.sort((a, b) => {
+      const av = a.latest || '';
+      const bv = b.latest || '';
+      return av === bv ? 0 : bv < av ? -1 : 1;
+    });
+  }, [section, works, watchIndex]);
 
-  const trackedShows = useMemo(
-    () =>
-      works
-        .filter(w => w.kind === 'episode')
-        .map(work => ({ work, ...computeShowProgress(work, watchIndex.get(work.id)) }))
-        .sort((a, b) => (b.latest?.watchedAt ?? '').localeCompare(a.latest?.watchedAt ?? '')),
-    [works, watchIndex]
-  );
+  const trackedShows = useMemo(() => {
+    if (!isHome) return [];
+    return works
+      .filter(w => w.kind === 'episode')
+      .map(work => ({ work, ...computeShowProgress(work, watchIndex.get(work.id)) }))
+      .sort((a, b) => {
+        const av = a.latest?.watchedAt ?? '';
+        const bv = b.latest?.watchedAt ?? '';
+        return av === bv ? 0 : bv < av ? -1 : 1;
+      });
+  }, [isHome, works, watchIndex]);
 
   const posterEvents = useMemo(() => {
     if (!isHome && !isLibrary && section !== '搜索') return [];
@@ -837,6 +892,30 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
       sort,
     });
   }, [recent, isHome, isLibrary, section, deferredQuery, lookup, sort, watchIndex]);
+
+  useEffect(() => {
+    setPosterLimit(POSTER_BATCH);
+  }, [section, sort, deferredQuery]);
+
+  useEffect(() => {
+    if (isHome || (!isLibrary && section !== '搜索') || posterLimit >= posterEvents.length) return;
+    const el = posterSentinelRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setPosterLimit(posterEvents.length);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(e => e.isIntersecting)) {
+          setPosterLimit(prev => Math.min(posterEvents.length, prev + POSTER_BATCH));
+        }
+      },
+      { rootMargin: '600px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isHome, isLibrary, section, posterLimit, posterEvents.length]);
 
   const isRequery = isRequerySyncState(manualSyncPhase, isSyncStalled);
   const syncBusy = syncActive || requerying;
@@ -1159,7 +1238,7 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
             <section className="home-header">
               <div className="home-greeting">
                 <h1 suppressHydrationWarning>
-                  {greetingFor(timeZone)}，{data.owner.username}
+                  {greeting}，{data.owner.username}
                 </h1>
                 <p>
                   记录每一段观影时光 · 本月已观看 <strong>{thisMonthCount}</strong> 次（{monthDeltaText}）
@@ -1309,7 +1388,7 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
                 )}
               </div>
               <div className={`poster-wall ${isLibrary || section === '搜索' ? 'library-wall' : ''}`}>
-                {(isHome ? posterEvents.slice(0, 10) : posterEvents).map((e, idx) => {
+                {(isHome ? posterEvents.slice(0, 10) : posterEvents.slice(0, posterLimit)).map((e, idx) => {
                   const w = lookup.get(e.workId);
                   if (!w) return null;
                   const entry = watchIndex.get(w.id);
@@ -1362,6 +1441,9 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
                   </div>
                 )}
               </div>
+              {!isHome && posterLimit < posterEvents.length && (
+                <div ref={posterSentinelRef} className="poster-wall-sentinel" aria-hidden="true" style={{ height: 1, width: '100%' }} />
+              )}
             </section>
           )}
 

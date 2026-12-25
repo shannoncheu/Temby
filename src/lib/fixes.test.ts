@@ -481,3 +481,186 @@ test('ticketImage produces clean cropped output and preserves image format on ti
   assert.equal((await sharp(out.buffer).metadata()).format, 'webp');
   assert.equal(out.autoCropped, false);
 });
+
+test('dilateMask and erodeMask match brute-force reference bit-for-bit across edge cases', async () => {
+  const { dilateMask, erodeMask } = await import('./server/ticket');
+  const bruteDilate = (src: Uint8Array, w: number, h: number, rx: number, ry: number) => {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let on = 0;
+        for (let yy = Math.max(0, y - ry); yy <= Math.min(h - 1, y + ry) && !on; yy++) {
+          for (let xx = Math.max(0, x - rx); xx <= Math.min(w - 1, x + rx); xx++) {
+            if (src[yy * w + xx]) { on = 1; break; }
+          }
+        }
+        out[y * w + x] = on;
+      }
+    }
+    return out;
+  };
+  const bruteErode = (src: Uint8Array, w: number, h: number, rx: number, ry: number) => {
+    const out = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let on = 1;
+        for (let yy = Math.max(0, y - ry); yy <= Math.min(h - 1, y + ry) && on; yy++) {
+          for (let xx = Math.max(0, x - rx); xx <= Math.min(w - 1, x + rx); xx++) {
+            if (!src[yy * w + xx]) { on = 0; break; }
+          }
+        }
+        out[y * w + x] = on;
+      }
+    }
+    return out;
+  };
+  let seed = 1234567;
+  const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  const cases = [
+    { w: 0, h: 0, rx: 4, ry: 10 },
+    { w: 1, h: 1, rx: 0, ry: 0 },
+    { w: 1, h: 1, rx: 5, ry: 5 },
+    { w: 3, h: 5, rx: 10, ry: 10 },
+    { w: 37, h: 43, rx: 0, ry: 0 },
+    { w: 37, h: 43, rx: 4, ry: 10 },
+    { w: 64, h: 48, rx: 4, ry: 10 },
+  ];
+  for (const { w, h, rx, ry } of cases) {
+    const src = new Uint8Array(w * h);
+    for (let i = 0; i < src.length; i++) src[i] = rand() > 0.72 ? 1 : 0;
+    assert.deepEqual(dilateMask(src, w, h, rx, ry), bruteDilate(src, w, h, rx, ry));
+    assert.deepEqual(erodeMask(src, w, h, rx, ry), bruteErode(src, w, h, rx, ry));
+    const closed = erodeMask(dilateMask(src, w, h, rx, ry), w, h, rx, ry);
+    assert.deepEqual(closed, bruteErode(bruteDilate(src, w, h, rx, ry), w, h, rx, ry));
+  }
+});
+
+test('sqliteDateToMs normalizes Date, integer, bigint, numeric text, SQLite datetime, ISO, and null', async () => {
+  const { sqliteDateToMs } = await import('./server/archive');
+  const expected = Date.UTC(2026, 2, 15, 8, 30, 45);
+  assert.equal(sqliteDateToMs(null), null);
+  assert.equal(sqliteDateToMs(undefined), null);
+  assert.equal(sqliteDateToMs(new Date(expected)), expected);
+  assert.equal(sqliteDateToMs(expected), expected);
+  assert.equal(sqliteDateToMs(BigInt(expected)), expected);
+  assert.equal(sqliteDateToMs(String(expected)), expected);
+  assert.equal(sqliteDateToMs('2026-03-15 08:30:45'), expected);
+  assert.equal(sqliteDateToMs('2026-03-15T08:30:45.000Z'), expected);
+  assert.equal(sqliteDateToMs(''), null);
+});
+
+test('archive snapshot keeps ETag parity, exact optional field shapes, and dataVersion invalidates on in-place metadata updates', async () => {
+  const { loadArchiveSnapshot, archiveEtag } = await import('./server/archive');
+  const { hydrateMetadata } = await import('./server/metadata');
+  const { syncOwner } = await import('./server/sync');
+  await db.media.createMany({
+    data: [
+      { id: 'movie:701', kind: 'movie', originalTitle: 'Movie 701', runtime: 110, rating: 7.5 },
+      { id: 'movie:702', kind: 'movie', originalTitle: 'Stub Only 702' },
+      { id: 'show:703', kind: 'episode', originalTitle: 'Show 703', airedEpisodes: 10 },
+    ],
+  });
+  await db.episode.createMany({
+    data: [
+      { id: 'ep-703-1', showId: 'show:703', season: 1, number: 1, runtime: 45 },
+      { id: 'ep-703-2', showId: 'show:703', season: 1, number: 2, runtime: null },
+    ],
+  });
+  await db.watchEvent.createMany({
+    data: [
+      { id: 'ev-m', ownerId, mediaId: 'movie:701', watchedAt: new Date('2026-05-01T10:00:00Z') },
+      { id: 'ev-e1', ownerId, mediaId: 'show:703', episodeId: 'ep-703-1', watchedAt: new Date('2026-05-02T10:00:00Z') },
+      { id: 'ev-e2', ownerId, mediaId: 'show:703', episodeId: 'ep-703-2', watchedAt: null },
+    ],
+  });
+  await db.ticketStub.create({
+    data: { ownerId, mediaId: 'movie:702', filePath: 'bbbbbbbb-1111-2222-3333-444444444444.webp' },
+  });
+  await db.syncState.create({
+    data: { ownerId, status: 'complete', mode: 'recent', capturedActivity: 'same-act', lastSuccessfulAt: new Date(), lastReconciledAt: new Date() },
+  });
+
+  const snap1 = await loadArchiveSnapshot(ownerId, 'csrf-1');
+  assert.equal(snap1.etag, await archiveEtag(ownerId, 'csrf-1'));
+  const mEv = snap1.data.events.find(e => e.id === 'ev-m')!;
+  const e1Ev = snap1.data.events.find(e => e.id === 'ev-e1')!;
+  const e2Ev = snap1.data.events.find(e => e.id === 'ev-e2')!;
+  assert.equal(mEv.season, undefined);
+  assert.equal(mEv.episode, undefined);
+  assert.equal(mEv.runtime, undefined);
+  assert.equal(e1Ev.season, 1);
+  assert.equal(e1Ev.episode, 1);
+  assert.equal(e1Ev.runtime, 45);
+  assert.equal(e2Ev.watchedAt, null);
+  assert.equal(e2Ev.runtime, null);
+  assert.ok(snap1.data.works.some(w => w.id === 'movie:702' && w.ticketStub?.includes('movie%3A702')));
+
+  // Unchanged sync check must NOT bump dataVersion or bust ETag.
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/sync/last_activities') return Response.json({ all: 'same-act' });
+    throw new Error('Unexpected fetch: ' + u.href);
+  };
+  assert.equal((await syncOwner(ownerId)).unchanged, true);
+  assert.equal(await archiveEtag(ownerId, 'csrf-1'), snap1.etag);
+
+  // In-place metadata update where metadataAt stays null (poster fetch fails on first attempt) MUST bust ETag via dataVersion.
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/movies/701') {
+      return Response.json({
+        title: 'Movie 701',
+        year: 2025,
+        runtime: 112,
+        ids: { tmdb: 7010 },
+        images: { poster: ['https://walter-r2.trakt.tv/fail.jpg'] },
+      });
+    }
+    if (u.pathname === '/movies/701/translations/zh') return Response.json([{ country: 'cn', title: '中文701' }]);
+    if (u.hostname === 'walter-r2.trakt.tv') return new Response(null, { status: 500 });
+    return Response.json({});
+  };
+  await hydrateMetadata(ownerId, 1);
+  const m701 = await db.media.findUniqueOrThrow({ where: { id: 'movie:701' } });
+  assert.equal(m701.metadataAt, null);
+  assert.equal(m701.chineseTitle, '中文701');
+  const etagAfter = await archiveEtag(ownerId, 'csrf-1');
+  assert.notEqual(etagAfter, snap1.etag);
+  assert.equal((await loadArchiveSnapshot(ownerId, 'csrf-1')).etag, etagAfter);
+});
+
+test('dateKey fast-path, localMinute cache, and reconcileArchive field comparators stay exact', async () => {
+  const { dateKey } = await import('./archive');
+  const { localMinute } = await import('./manual-time');
+  const { reconcileArchive } = await import('./client-archive');
+  for (const tz of ['Asia/Shanghai', 'America/Los_Angeles', 'Europe/London', 'UTC', 'Pacific/Auckland']) {
+    const fmt = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+    for (const iso of ['2024-02-29T23:30:00Z', '2025-12-31T23:59:00Z', '2026-01-01T00:01:00Z', '2026-03-08T09:59:00Z', '2026-11-01T08:30:00Z']) {
+      const parts = fmt.formatToParts(new Date(iso));
+      const expected = `${parts.find(p => p.type === 'year')!.value}-${parts.find(p => p.type === 'month')!.value}-${parts.find(p => p.type === 'day')!.value}`;
+      assert.equal(dateKey(iso, tz), expected);
+      const lm = localMinute(iso, tz);
+      assert.match(lm, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+    }
+  }
+  const base: import('./archive-data').ArchiveData = {
+    owner: { username: 'u', timezone: 'UTC', hasAvatar: false },
+    csrf: 'c',
+    sync: { status: 'complete', mode: 'recent', completedPage: 0, completedCount: 1, expectedCount: 1, lastCheckedAt: null, lastSuccessfulAt: null, lastReconciledAt: null, errorCode: null, retryAt: null },
+    works: [{ id: 'movie:1', title: 'A', originalTitle: 'A', year: 2024, kind: 'movie', poster: '/p', runtime: 100, rating: 7.5, description: 'd', airedEpisodes: null, ticketStub: null }],
+    events: [{ id: '1', workId: 'movie:1', watchedAt: '2026-01-01T00:00:00.000Z', season: undefined, episode: undefined, runtime: undefined }],
+  };
+  assert.equal(reconcileArchive(base, structuredClone(base)), base);
+  for (const mutate of [
+    (d: typeof base) => { d.works[0].ticketStub = '/api/ticket?id=movie:1'; },
+    (d: typeof base) => { d.works[0].airedEpisodes = 12; },
+    (d: typeof base) => { d.works[0].rating = 8.0; },
+    (d: typeof base) => { d.events[0].season = 1; },
+    (d: typeof base) => { d.events[0].episode = 2; },
+    (d: typeof base) => { d.events[0].runtime = 42; },
+  ]) {
+    const next = structuredClone(base);
+    mutate(next);
+    assert.notEqual(reconcileArchive(base, next), base);
+  }
+});

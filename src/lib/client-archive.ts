@@ -49,18 +49,49 @@ function sameFlatRecord(a:object,b:object):boolean{
  return true;
 }
 
-function sameFlatList<T extends object>(a:T[],b:T[]):boolean{
- if(a===b)return true;
- if(a.length!==b.length)return false;
- for(let i=0;i<a.length;i++){
-  if(!sameFlatRecord(a[i],b[i]))return false;
+function sameEvent(a: WatchEvent, b: WatchEvent): boolean {
+ return (
+  a === b ||
+  (a.id === b.id &&
+   a.workId === b.workId &&
+   a.watchedAt === b.watchedAt &&
+   Object.is(a.season, b.season) &&
+   Object.is(a.episode, b.episode) &&
+   Object.is(a.runtime, b.runtime))
+ );
+}
+
+function sameWork(a: Work, b: Work): boolean {
+ return (
+  a === b ||
+  (a.id === b.id &&
+   a.title === b.title &&
+   a.originalTitle === b.originalTitle &&
+   Object.is(a.year, b.year) &&
+   a.kind === b.kind &&
+   a.poster === b.poster &&
+   Object.is(a.runtime, b.runtime) &&
+   Object.is(a.rating, b.rating) &&
+   a.description === b.description &&
+   Object.is(a.season, b.season) &&
+   Object.is(a.episode, b.episode) &&
+   Object.is(a.airedEpisodes, b.airedEpisodes) &&
+   Object.is(a.ticketStub, b.ticketStub))
+ );
+}
+
+function sameList<T>(a: T[], b: T[], eq: (x: T, y: T) => boolean): boolean {
+ if (a === b) return true;
+ if (a.length !== b.length) return false;
+ for (let i = 0; i < a.length; i++) {
+  if (!eq(a[i], b[i])) return false;
  }
  return true;
 }
 
 export function reconcileArchive(previous:ArchiveData,next:ArchiveData):ArchiveData{
- const events=sameFlatList(previous.events,next.events)?previous.events:next.events;
- const works=sameFlatList(previous.works,next.works)?previous.works:next.works;
+ const events=sameList(previous.events,next.events,sameEvent)?previous.events:next.events;
+ const works=sameList(previous.works,next.works,sameWork)?previous.works:next.works;
  const owner=sameFlatRecord(previous.owner,next.owner)?previous.owner:next.owner;
  const sync=sameFlatRecord(previous.sync,next.sync)?previous.sync:next.sync;
  const merged={...next,events,works,owner,sync};
@@ -91,11 +122,12 @@ export function filterTimelineEvents(
         (!q || `${w.title} ${w.originalTitle}`.toLowerCase().includes(q))
       );
     })
-    .sort((a, b) =>
-      opts.historyOrder === 'asc'
-        ? (a.watchedAt ?? '').localeCompare(b.watchedAt ?? '')
-        : (b.watchedAt ?? '').localeCompare(a.watchedAt ?? '')
-    );
+    .sort((a, b) => {
+      const av = a.watchedAt ?? '';
+      const bv = b.watchedAt ?? '';
+      if (av === bv) return 0;
+      return opts.historyOrder === 'asc' ? (av < bv ? -1 : 1) : (bv < av ? -1 : 1);
+    });
 }
 
 /**

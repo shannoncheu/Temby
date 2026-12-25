@@ -115,6 +115,7 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
    }
    // A transient translation/TMDB failure must not erase values obtained by an earlier refresh.
    await db.media.update({where:{id:work.id},data:{originalTitle:string(data.title)||work.originalTitle,year:integer(data.year)??work.year,tmdbId,chineseTitle:chineseTitle??work.chineseTitle,description:description??work.description,runtime:runtime??work.runtime,rating:typeof data.rating==='number'&&Number(data.votes)>0?data.rating:work.rating,airedEpisodes:airedEpisodes??work.airedEpisodes,posterPath,metadataAt:nextMetadataAt}});
+   await db.syncState.updateMany({where:{ownerId},data:{dataVersion:{increment:1}}});
   }catch(error){
    if(error instanceof TraktError&&[401,429].includes(error.status))break;
    const is404=error instanceof TraktError&&error.status===404;
@@ -131,10 +132,12 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
  let episodes=await db.episode.findMany({where:{...baseWhere,...(state?.metadataCursor?{id:{gt:state.metadataCursor}}:{})},orderBy:{id:'asc'},take:limit});
  if(!episodes.length&&state?.metadataCursor)episodes=await db.episode.findMany({where:baseWhere,orderBy:{id:'asc'},take:limit});
  for(const episode of episodes){
+  let episodeUpdated=false;
   try{
    const data=object((await ownerRead(ownerId,`/shows/${episode.showId.split(':')[1]}/seasons/${episode.season}/episodes/${episode.number}`,{extended:'full'})).data);
    if(typeof data.runtime==='number'&&data.runtime>0){
     await db.episode.update({where:{id:episode.id},data:{runtime:data.runtime,title:string(data.title)||episode.title}});
+    episodeUpdated=true;
     episodeBackoff.delete(episode.id);
    }else{
     // Trakt explicitly returned no positive runtime: cool down for 7 days instead of re-querying every 15 minutes.
@@ -147,7 +150,7 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
    console.warn(`[metadata] ${new Date().toISOString()} episode skipped: ${safeError(error)}`);
   }
   // Advance even when an episode fails or has no runtime, so it cannot starve later episodes.
-  await db.syncState.upsert({where:{ownerId},create:{ownerId,metadataCursor:episode.id},update:{metadataCursor:episode.id}});
+  await db.syncState.upsert({where:{ownerId},create:{ownerId,metadataCursor:episode.id,...(episodeUpdated?{dataVersion:1}:{})},update:{metadataCursor:episode.id,...(episodeUpdated?{dataVersion:{increment:1}}:{})}});
  }
  }finally{
   activeMetadataOwners.delete(ownerId);
