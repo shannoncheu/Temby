@@ -114,8 +114,31 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
     mediaBackoff.delete(work.id);
    }
    // A transient translation/TMDB failure must not erase values obtained by an earlier refresh.
-   await db.media.update({where:{id:work.id},data:{originalTitle:string(data.title)||work.originalTitle,year:integer(data.year)??work.year,tmdbId,chineseTitle:chineseTitle??work.chineseTitle,description:description??work.description,runtime:runtime??work.runtime,rating:typeof data.rating==='number'&&Number(data.votes)>0?data.rating:work.rating,airedEpisodes:airedEpisodes??work.airedEpisodes,posterPath,metadataAt:nextMetadataAt}});
-   await db.syncState.updateMany({where:{ownerId},data:{dataVersion:{increment:1}}});
+   const nextOriginalTitle=string(data.title)||work.originalTitle;
+   const nextYear=integer(data.year)??work.year;
+   const nextChineseTitle=chineseTitle??work.chineseTitle;
+   const nextDescription=description??work.description;
+   const nextRuntime=runtime??work.runtime;
+   const nextRating=typeof data.rating==='number'&&Number(data.votes)>0?data.rating:work.rating;
+   const nextAiredEpisodes=airedEpisodes??work.airedEpisodes;
+   const archiveChanged=
+    nextOriginalTitle!==work.originalTitle||
+    nextYear!==work.year||
+    nextChineseTitle!==work.chineseTitle||
+    nextDescription!==work.description||
+    nextRuntime!==work.runtime||
+    nextRating!==work.rating||
+    nextAiredEpisodes!==work.airedEpisodes||
+    posterPath!==work.posterPath;
+   await db.$transaction(async tx=>{
+    await tx.media.update({where:{id:work.id},data:{originalTitle:nextOriginalTitle,year:nextYear,tmdbId,chineseTitle:nextChineseTitle,description:nextDescription,runtime:nextRuntime,rating:nextRating,airedEpisodes:nextAiredEpisodes,posterPath,metadataAt:nextMetadataAt}});
+    if(archiveChanged){
+     await tx.syncState.updateMany({
+      where:{owner:{OR:[{events:{some:{mediaId:work.id}}},{ticketStubs:{some:{mediaId:work.id}}}]}},
+      data:{dataVersion:{increment:1}},
+     });
+    }
+   });
   }catch(error){
    if(error instanceof TraktError&&[401,429].includes(error.status))break;
    const is404=error instanceof TraktError&&error.status===404;
@@ -132,12 +155,11 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
  let episodes=await db.episode.findMany({where:{...baseWhere,...(state?.metadataCursor?{id:{gt:state.metadataCursor}}:{})},orderBy:{id:'asc'},take:limit});
  if(!episodes.length&&state?.metadataCursor)episodes=await db.episode.findMany({where:baseWhere,orderBy:{id:'asc'},take:limit});
  for(const episode of episodes){
-  let episodeUpdated=false;
+  let epData:{runtime:number;title:string|null}|null=null;
   try{
    const data=object((await ownerRead(ownerId,`/shows/${episode.showId.split(':')[1]}/seasons/${episode.season}/episodes/${episode.number}`,{extended:'full'})).data);
    if(typeof data.runtime==='number'&&data.runtime>0){
-    await db.episode.update({where:{id:episode.id},data:{runtime:data.runtime,title:string(data.title)||episode.title}});
-    episodeUpdated=true;
+    epData={runtime:data.runtime,title:string(data.title)||episode.title};
     episodeBackoff.delete(episode.id);
    }else{
     // Trakt explicitly returned no positive runtime: cool down for 7 days instead of re-querying every 15 minutes.
@@ -149,8 +171,21 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
    setBounded(episodeBackoff,episode.id,Date.now()+(is404?24:1)*3600000,10000);
    console.warn(`[metadata] ${new Date().toISOString()} episode skipped: ${safeError(error)}`);
   }
-  // Advance even when an episode fails or has no runtime, so it cannot starve later episodes.
-  await db.syncState.upsert({where:{ownerId},create:{ownerId,metadataCursor:episode.id,...(episodeUpdated?{dataVersion:1}:{})},update:{metadataCursor:episode.id,...(episodeUpdated?{dataVersion:{increment:1}}:{})}});
+  // Advance cursor atomically with any episode update so cache invalidation cannot drift on failure.
+  await db.$transaction(async tx=>{
+   const epArchiveChanged=!!epData&&epData.runtime!==episode.runtime;
+   const epChanged=!!epData&&(epArchiveChanged||epData.title!==episode.title);
+   if(epChanged&&epData){
+    await tx.episode.update({where:{id:episode.id},data:epData});
+   }
+   await tx.syncState.upsert({where:{ownerId},create:{ownerId,metadataCursor:episode.id},update:{metadataCursor:episode.id}});
+   if(epArchiveChanged){
+    await tx.syncState.updateMany({
+     where:{owner:{events:{some:{episodeId:episode.id}}}},
+     data:{dataVersion:{increment:1}},
+    });
+   }
+  });
  }
  }finally{
   activeMetadataOwners.delete(ownerId);

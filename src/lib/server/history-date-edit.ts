@@ -100,13 +100,18 @@ function matchNew(item:HistoryDateEditItem,rows:unknown[]){
 async function commit(op:HistoryDateEdit,item:HistoryDateEditItem,raw:unknown,lease:{current:Date}){
  const row=normalizeHistory(raw);if(row.event.mediaId!==item.mediaId||row.event.episodeId!==item.episodeId||!row.event.watchedAt||minuteIso(row.event.watchedAt.toISOString())!==item.newWatchedAt.toISOString())throw Error('REMOTE_CHECK_FAILED');
  await withOwnerLease(op.ownerId,lease.current,async tx=>{
+  const prevTarget=await tx.watchEvent.findUnique({where:{id:row.event.id},select:{ownerId:true,mediaId:true,episodeId:true,watchedAt:true}});
   await tx.watchEvent.upsert({where:{id:row.event.id},create:{...row.event,ownerId:op.ownerId},update:row.event});
+  let archiveChanged=!prevTarget||prevTarget.mediaId!==row.event.mediaId||prevTarget.episodeId!==row.event.episodeId||(prevTarget.watchedAt?.getTime()??null)!==(row.event.watchedAt?.getTime()??null);
   if(row.event.id!==item.oldEventId){
-   await tx.watchEvent.deleteMany({where:{id:item.oldEventId,ownerId:op.ownerId}});
+   const deleted=await tx.watchEvent.deleteMany({where:{id:item.oldEventId,ownerId:op.ownerId}});
+   if(deleted.count>0)archiveChanged=true;
    await tx.manualHistoryIntent.updateMany({where:{ownerId:op.ownerId,remoteEventId:item.oldEventId},data:{status:'superseded',errorCode:'DATE_CHANGED',remoteEventId:row.event.id}});
   }
   await tx.historyDateEditItem.update({where:{id:item.id},data:{status:'confirmed',newEventId:row.event.id,errorCode:null}});
-  await tx.syncState.updateMany({where:{ownerId:op.ownerId},data:{dataVersion:{increment:1}}});
+  if(archiveChanged){
+   await tx.syncState.updateMany({where:{ownerId:op.ownerId},data:{dataVersion:{increment:1}}});
+  }
  });
 }
 async function assertWriteConsent(op:HistoryDateEdit,lease:{current:Date}){

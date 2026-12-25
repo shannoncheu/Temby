@@ -214,10 +214,14 @@ export async function importShowHistory(ownerId: string, showId: string, deadlin
    ]);
    const newEpisodes: NonNullable<(typeof rows)[number]['episode']>[] = [];
    const changedEpisodes: NonNullable<(typeof rows)[number]['episode']>[] = [];
+   let epArchiveMutated = false;
    for (const ep of episodes.values()) {
     const ex = existingEpisodes.get(ep.id);
-    if (!ex) { newEpisodes.push(ep); continue; }
-    if (ex.showId !== ep.showId || ex.season !== ep.season || ex.number !== ep.number || (ep.title != null && ep.title !== ex.title) || (ep.runtime != null && ep.runtime !== ex.runtime)) {
+    if (!ex) { newEpisodes.push(ep); epArchiveMutated = true; continue; }
+    const archiveDiff = ex.showId !== ep.showId || ex.season !== ep.season || ex.number !== ep.number || (ep.runtime != null && ep.runtime !== ex.runtime);
+    const titleDiff = ep.title != null && ep.title !== ex.title;
+    if (archiveDiff) epArchiveMutated = true;
+    if (archiveDiff || titleDiff) {
      changedEpisodes.push(ep);
     }
    }
@@ -227,16 +231,20 @@ export async function importShowHistory(ownerId: string, showId: string, deadlin
    }
    const newEvents: (typeof rows)[number]['event'][] = [];
    const changedEvents: { event: (typeof rows)[number]['event']; prevWatchedAt: Date | null }[] = [];
+   let eventArchiveMutated = false;
    for (const ev of eventById.values()) {
     const existing = existingEvents.get(ev.id);
     if (existing) {
      const prevMs = existing.watchedAt?.getTime() ?? null;
      const nextMs = ev.watchedAt?.getTime() ?? null;
-     if (prevMs !== nextMs || existing.episodeId !== ev.episodeId || existing.action !== ev.action) {
+     const archiveDiff = prevMs !== nextMs || existing.episodeId !== ev.episodeId;
+     if (archiveDiff) eventArchiveMutated = true;
+     if (archiveDiff || existing.action !== ev.action) {
       changedEvents.push({ event: ev, prevWatchedAt: existing.watchedAt });
      }
     } else {
      newEvents.push(ev);
+     eventArchiveMutated = true;
     }
    }
    if (newEvents.length) {
@@ -250,8 +258,7 @@ export async function importShowHistory(ownerId: string, showId: string, deadlin
      await tx.manualHistoryIntent.updateMany({ where: { ownerId, status: 'confirmed', remoteEventId: ev.id }, data: { status: 'superseded', errorCode: 'DATE_CHANGED' } });
     }
    }
-   const chunkMutated = newEpisodes.length > 0 || changedEpisodes.length > 0 || newEvents.length > 0 || changedEvents.length > 0;
-   if (chunkMutated) {
+   if (epArchiveMutated || eventArchiveMutated) {
     await tx.syncState.updateMany({ where: { ownerId }, data: { dataVersion: { increment: 1 } } });
    }
    return isLast ? await reconcileBatchHistory(tx, ownerId) : 0;

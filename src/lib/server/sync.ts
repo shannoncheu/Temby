@@ -116,7 +116,7 @@ async function verifyEpisodeGroupInShow(
  showTraktId:string,
  items:{intentId:string;targetTraktId:string;intentWatchedAt:Date;localWatchedAt:Date|null;remoteEventId:string;isDateEdit?:boolean}[],
  windowCutoff:Date|null,
-):Promise<{verified:boolean;dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;minuteChanged:boolean;isDateEdit?:boolean}[]}>{
+):Promise<{verified:boolean;dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;watchedAtChanged:boolean;minuteChanged:boolean;isDateEdit?:boolean}[]}>{
  if(!/^\d+$/.test(showTraktId))return {verified:false,dateUpdates:[]};
  try{
   const expectedMediaId=`show:${showTraktId}`;
@@ -141,7 +141,7 @@ async function verifyEpisodeGroupInShow(
    if(remaining.size===0)break;
   }
   if(remaining.size>0&&seen.size!==(total??0))return {verified:false,dateUpdates:[]};
-  const dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
+  const dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;watchedAtChanged:boolean;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
   for(const item of items){
    const remote=remoteMap.get(item.remoteEventId);
    if(!remote||remote.mediaId!==expectedMediaId||remote.episodeId!==item.targetTraktId){
@@ -159,7 +159,7 @@ async function verifyEpisodeGroupInShow(
      // Moved into the recent sync window yet wasn't seen in the recent scan: escalate to safe full reconciliation.
      return {verified:false,dateUpdates:[]};
     }
-    dateUpdates.push({eventId:item.remoteEventId,intentId:item.intentId,watchedAt:remote.watchedAt,minuteChanged:remoteMin!==intentMin,isDateEdit:item.isDateEdit});
+    dateUpdates.push({eventId:item.remoteEventId,intentId:item.intentId,watchedAt:remote.watchedAt,watchedAtChanged:remoteMs!==localMs,minuteChanged:remoteMin!==intentMin,isDateEdit:item.isDateEdit});
    }
   }
   return {verified:true,dateUpdates};
@@ -261,10 +261,14 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      if(newMedia.length)await tx.media.createMany({data:newMedia});
      const newEpisodes:NonNullable<(typeof rows)[number]['episode']>[]=[];
      const changedEpisodes:NonNullable<(typeof rows)[number]['episode']>[]=[];
+     let epArchiveMutated=false;
      for(const ep of episodeMap.values()){
       const ex=existingEpisodes.get(ep.id);
-      if(!ex){newEpisodes.push(ep);continue;}
-      if(ex.showId!==ep.showId||ex.season!==ep.season||ex.number!==ep.number||(ep.title!=null&&ep.title!==ex.title)||(ep.runtime!=null&&ep.runtime!==ex.runtime)){
+      if(!ex){newEpisodes.push(ep);epArchiveMutated=true;continue;}
+      const archiveDiff=ex.showId!==ep.showId||ex.season!==ep.season||ex.number!==ep.number||(ep.runtime!=null&&ep.runtime!==ex.runtime);
+      const titleDiff=ep.title!=null&&ep.title!==ex.title;
+      if(archiveDiff)epArchiveMutated=true;
+      if(archiveDiff||titleDiff){
        changedEpisodes.push(ep);
       }
      }
@@ -281,12 +285,15 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      const newEvents:(typeof rows)[number]['event'][]=[];
      const unchangedEventIds:string[]=[];
      const changedEvents:(typeof rows)[number]['event'][]=[];
+     let eventArchiveMutated=false;
      for(const ev of eventById.values()){
       const ex=existingEvents.get(ev.id);
-      if(!ex){newEvents.push(ev);continue;}
+      if(!ex){newEvents.push(ev);eventArchiveMutated=true;continue;}
       const prevMs=ex.watchedAt?.getTime()??null;
       const nextMs=ev.watchedAt?.getTime()??null;
-      if(ex.mediaId===ev.mediaId&&ex.episodeId===ev.episodeId&&prevMs===nextMs&&ex.action===ev.action){
+      const archiveDiff=ex.mediaId!==ev.mediaId||ex.episodeId!==ev.episodeId||prevMs!==nextMs;
+      if(archiveDiff)eventArchiveMutated=true;
+      if(!archiveDiff&&ex.action===ev.action){
        unchangedEventIds.push(ev.id);
       }else{
        changedEvents.push(ev);
@@ -301,7 +308,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      for(const ev of changedEvents){
       await tx.watchEvent.update({where:{id:ev.id},data:{...ev,seenRun:runId}});
      }
-     const pageMutated=newMedia.length>0||newEpisodes.length>0||changedEpisodes.length>0||newEvents.length>0||changedEvents.length>0;
+     const pageMutated=newMedia.length>0||epArchiveMutated||eventArchiveMutated;
      const renewed=await tx.syncState.updateMany({where:{AND:[{ownerId},{leaseExpiresAt:leaseToken},{leaseExpiresAt:{gt:new Date()}}]},data:{completedPage:page,expectedCount:total,completedCount:{increment:rows.length},leaseExpiresAt:nextLease,...(pageMutated?{dataVersion:{increment:1}}:{})}});
      if(!renewed.count)throw new Error('SYNC_BUSY');
     },{timeout:30000,maxWait:10000});
@@ -354,7 +361,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
     const [confirmedManuals,confirmedDateEdits]=await Promise.all([
      db.manualHistoryIntent.findMany({
       where:{ownerId,status:'confirmed',remoteEventId:{not:null},confirmedAt:{gte:state.lastSuccessfulAt}},
-      select:{id:true,kind:true,targetTraktId:true,showTraktId:true,watchedAt:true,remoteEventId:true},
+      select:{id:true,kind:true,targetTraktId:true,showTraktId:true,season:true,episode:true,watchedAt:true,remoteEventId:true},
      }),
      db.historyDateEditItem.findMany({
       where:{status:'confirmed',newEventId:{not:null},operation:{ownerId,status:'confirmed',updatedAt:{gte:state.lastSuccessfulAt}}},
@@ -365,11 +372,16 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      let allVerified=true,usedRemoteLookup=false;
      const unSeenShowGroups=new Map<string,{intentId:string;targetTraktId:string;intentWatchedAt:Date;localWatchedAt:Date|null;remoteEventId:string;isDateEdit?:boolean}[]>();
      const unSeenSingles:{kind:string;targetTraktId:string;watchedAt:Date;localWatchedAt:Date|null;remoteEventId:string}[]=[];
-     const pendingDateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
+     const pendingDateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;watchedAtChanged:boolean;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
      for(const manual of confirmedManuals){
-      const event=await db.watchEvent.findFirst({where:{id:manual.remoteEventId!,ownerId},select:{id:true,episodeId:true,watchedAt:true,seenRun:true}});
+      const event=await db.watchEvent.findFirst({where:{id:manual.remoteEventId!,ownerId},select:{id:true,mediaId:true,episodeId:true,watchedAt:true,seenRun:true,episode:{select:{season:true,number:true}}}});
       if(!event){allVerified=false;break;}
-      if(manual.kind==='episode'&&event.episodeId!==manual.targetTraktId){allVerified=false;break;}
+      if(manual.kind==='episode'){
+       const expectedMediaId=manual.showTraktId?`show:${manual.showTraktId}`:null;
+       const exactMatch=event.episodeId===manual.targetTraktId&&(!expectedMediaId||event.mediaId===expectedMediaId);
+       const slotMatch=expectedMediaId!==null&&event.mediaId===expectedMediaId&&manual.season!==null&&manual.episode!==null&&event.episode?.season===manual.season&&event.episode?.number===manual.episode;
+       if(!exactMatch&&!slotMatch){allVerified=false;break;}
+      }
       if(event.seenRun===runId){
        const eventMin=event.watchedAt?minuteIso(event.watchedAt.toISOString()):null;
        if(eventMin!==minuteIso(manual.watchedAt.toISOString())){
@@ -379,7 +391,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
       }
       if(manual.kind==='episode'&&manual.showTraktId){
        const list=unSeenShowGroups.get(manual.showTraktId)??[];
-       list.push({intentId:manual.id,targetTraktId:manual.targetTraktId,intentWatchedAt:manual.watchedAt,localWatchedAt:event.watchedAt,remoteEventId:manual.remoteEventId!});
+       list.push({intentId:manual.id,targetTraktId:event.episodeId??manual.targetTraktId,intentWatchedAt:manual.watchedAt,localWatchedAt:event.watchedAt,remoteEventId:manual.remoteEventId!});
        unSeenShowGroups.set(manual.showTraktId,list);
       }else{
        unSeenSingles.push({kind:manual.kind,targetTraktId:manual.targetTraktId,watchedAt:manual.watchedAt,localWatchedAt:event.watchedAt,remoteEventId:manual.remoteEventId!});
@@ -424,13 +436,19 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      }
      if(allVerified&&pendingDateUpdates.length>0){
       await withOwnerLease(ownerId,leaseToken,async tx=>{
+       let eventUpdated=false;
        for(const u of pendingDateUpdates){
-        await tx.watchEvent.updateMany({where:{id:u.eventId,ownerId},data:{watchedAt:u.watchedAt}});
+        if(u.watchedAtChanged){
+         const res=await tx.watchEvent.updateMany({where:{id:u.eventId,ownerId},data:{watchedAt:u.watchedAt}});
+         if(res.count>0)eventUpdated=true;
+        }
         if(u.minuteChanged&&!u.isDateEdit){
          await tx.manualHistoryIntent.updateMany({where:{id:u.intentId,ownerId,status:'confirmed'},data:{status:'superseded',errorCode:'DATE_CHANGED'}});
         }
        }
-       await tx.syncState.update({where:{ownerId},data:{dataVersion:{increment:1}}});
+       if(eventUpdated){
+        await tx.syncState.update({where:{ownerId},data:{dataVersion:{increment:1}}});
+       }
       });
      }
      explainedByManual=allVerified;

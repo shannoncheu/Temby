@@ -33,7 +33,6 @@ before(async () => {
   sqlite.close();
   db = (await import('./server/db')).db;
   await (await import('./server/db')).configureSqliteConnection();
-  await (await import('./server/db')).ensureSchemaUpgrades();
 });
 
 beforeEach(async () => {
@@ -414,44 +413,136 @@ test('accessToken preserves force refresh when competing lock holder failed with
   assert.equal(decrypt((await db.owner.findUniqueOrThrow({ where: { id: ownerId } })).encryptedAccessToken!), 'brand-new-token');
 });
 
-test('docker-entrypoint migrations work on fresh DB and upgrade pre-baseline DB without data loss', async () => {
+test('docker-entrypoint migrations unify fresh, partial, legacy, half-applied, repeated startups, and Prisma CLI interoperability', async () => {
+  const { execFileSync } = await import('node:child_process');
   const { runStartupMigrations } = await import('../../scripts/docker-entrypoint.mjs');
   const migrationsDir = join(process.cwd(), 'prisma/migrations');
+  const prismaBin = join(process.cwd(), 'node_modules/.bin/prisma');
+  const runPrisma = (dbFile: string, args: string[]) =>
+    execFileSync(prismaBin, ['migrate', ...args], {
+      cwd: process.cwd(),
+      env: { ...process.env, DATABASE_URL: `file:${dbFile}` },
+      encoding: 'utf8',
+    });
 
-  // A) Fresh empty DB
+  // A) Fresh DB -> repeated startups -> Prisma CLI status & deploy agree
   const freshDir = mkdtempSync(join(tmpdir(), 'temby-mig-fresh-'));
   const freshDb = join(freshDir, 'cinema.db');
   const resFresh = runStartupMigrations(`file:${freshDb}`, migrationsDir);
-  assert.ok(resFresh.applied.includes('202612250001_episode_index_and_perf'));
+  assert.equal(resFresh.applied.length, 8);
+  assert.equal(resFresh.baselined.length, 0);
   const resFresh2 = runStartupMigrations(`file:${freshDb}`, migrationsDir);
-  assert.equal(resFresh2.applied.length, 0, 'second run must be idempotent');
+  assert.deepEqual({ applied: resFresh2.applied, baselined: resFresh2.baselined }, { applied: [], baselined: [] });
+  const resFresh3 = runStartupMigrations(`file:${freshDb}`, migrationsDir);
+  assert.deepEqual({ applied: resFresh3.applied, baselined: resFresh3.baselined }, { applied: [], baselined: [] });
+  assert.match(runPrisma(freshDb, ['status']), /Database schema is up to date/);
+  assert.match(runPrisma(freshDb, ['deploy']), /No pending migrations/);
 
-  // B) Pre-baseline DB (only first 7 migrations + sample data, no _prisma_migrations table)
-  const oldDir = mkdtempSync(join(tmpdir(), 'temby-mig-old-'));
-  const oldDb = join(oldDir, 'cinema.db');
-  const sqlite = new DatabaseSync(oldDb);
-  for (const dir of readdirSync(migrationsDir).sort()) {
-    if (dir === 'migration_lock.toml' || dir >= '202612250001') continue;
-    sqlite.exec(readFileSync(join(migrationsDir, dir, 'migration.sql'), 'utf8'));
+  // B) Prisma CLI deploy -> docker-entrypoint is a complete no-op
+  const cliDir = mkdtempSync(join(tmpdir(), 'temby-mig-cli-'));
+  const cliDb = join(cliDir, 'cinema.db');
+  runPrisma(cliDb, ['deploy']);
+  const afterCli = runStartupMigrations(`file:${cliDb}`, migrationsDir);
+  assert.deepEqual({ applied: afterCli.applied, baselined: afterCli.baselined }, { applied: [], baselined: [] });
+
+  // C) Partial old DB (only migrations 1-3, no _prisma_migrations) -> upgrades cleanly & preserves data
+  const partial13Dir = mkdtempSync(join(tmpdir(), 'temby-mig-p13-'));
+  const partial13Db = join(partial13Dir, 'cinema.db');
+  {
+    const sqlite = new DatabaseSync(partial13Db);
+    for (const dir of readdirSync(migrationsDir).sort()) {
+      if (dir === 'migration_lock.toml' || dir >= '202610270004') continue;
+      sqlite.exec(readFileSync(join(migrationsDir, dir, 'migration.sql'), 'utf8'));
+    }
+    sqlite.exec(`
+      INSERT INTO "Owner" ("id","traktUserId","username","timezone","createdAt","updatedAt") VALUES ('o1','u1','alice','Asia/Shanghai',1,1);
+      INSERT INTO "Media" ("id","kind","originalTitle") VALUES ('show:1','episode','Show 1');
+      INSERT INTO "Episode" ("id","showId","season","number") VALUES ('e1','show:1',1,1);
+      INSERT INTO "WatchEvent" ("id","ownerId","mediaId","episodeId","importedAt") VALUES ('w1','o1','show:1','e1',1);
+      INSERT INTO "SyncState" ("ownerId","status","completedPage","completedCount") VALUES ('o1','complete',1,1);
+    `);
+    sqlite.close();
   }
-  sqlite.exec(`
-    INSERT INTO "Owner" ("id","traktUserId","username","timezone","createdAt","updatedAt") VALUES ('o1','u1','alice','Asia/Shanghai',1,1);
-    INSERT INTO "Media" ("id","kind","originalTitle") VALUES ('show:1','episode','Show 1');
-    INSERT INTO "Episode" ("id","showId","season","number") VALUES ('e1','show:1',1,1);
-    INSERT INTO "WatchEvent" ("id","ownerId","mediaId","episodeId","importedAt") VALUES ('w1','o1','show:1','e1',1);
-  `);
-  sqlite.close();
-  const resUp = runStartupMigrations(`file:${oldDb}`, migrationsDir);
-  assert.deepEqual(resUp.applied, ['202612250001_episode_index_and_perf']);
-  const check = new DatabaseSync(oldDb);
-  assert.equal(check.prepare('SELECT COUNT(*) AS n FROM "WatchEvent"').get()?.n, 1);
-  // Confirm Episode allows a second Trakt ID for same (showId, season, number) post-upgrade.
-  check.exec(`INSERT INTO "Episode" ("id","showId","season","number") VALUES ('e2','show:1',1,1);`);
-  assert.equal(check.prepare('SELECT COUNT(*) AS n FROM "Episode"').get()?.n, 2);
-  check.close();
+  const resP13 = runStartupMigrations(`file:${partial13Db}`, migrationsDir);
+  assert.equal(resP13.baselined.length, 3);
+  assert.equal(resP13.applied.length, 5);
+  assert.match(runPrisma(partial13Db, ['status']), /Database schema is up to date/);
+  {
+    const check = new DatabaseSync(partial13Db);
+    assert.equal(check.prepare('SELECT COUNT(*) AS n FROM "WatchEvent"').get()?.n, 1);
+    check.exec(`INSERT INTO "Episode" ("id","showId","season","number") VALUES ('e2','show:1',1,1);`);
+    assert.equal(check.prepare('SELECT COUNT(*) AS n FROM "Episode"').get()?.n, 2);
+    check.close();
+  }
 
-  rmSync(freshDir, { recursive: true, force: true });
-  rmSync(oldDir, { recursive: true, force: true });
+  // D) Partial old DB (migrations 1-4 + runtime-created TicketStub, missing 5/7/8)
+  const partial14Dir = mkdtempSync(join(tmpdir(), 'temby-mig-p14-'));
+  const partial14Db = join(partial14Dir, 'cinema.db');
+  {
+    const sqlite = new DatabaseSync(partial14Db);
+    for (const dir of readdirSync(migrationsDir).sort()) {
+      if (dir === 'migration_lock.toml') continue;
+      if (dir < '202610290001' || dir === '202611160001_ticket_stub') {
+        sqlite.exec(readFileSync(join(migrationsDir, dir, 'migration.sql'), 'utf8'));
+      }
+    }
+    sqlite.exec(`
+      INSERT INTO "Owner" ("id","traktUserId","username","timezone","createdAt","updatedAt") VALUES ('o1','u1','alice','Asia/Shanghai',1,1);
+      INSERT INTO "Media" ("id","kind","originalTitle") VALUES ('movie:1','movie','Film 1');
+      INSERT INTO "TicketStub" ("id","ownerId","mediaId","filePath","createdAt","updatedAt") VALUES ('t1','o1','movie:1','aaaaaaaa-1111-2222-3333-444444444444.webp',1,1);
+    `);
+    sqlite.close();
+  }
+  const resP14 = runStartupMigrations(`file:${partial14Db}`, migrationsDir);
+  assert.ok(resP14.baselined.includes('202611160001_ticket_stub'));
+  assert.deepEqual(resP14.applied, ['202610290001_history_date_edits', '202611210001_archive_query_indexes', '202612250001_episode_index_and_perf']);
+  assert.match(runPrisma(partial14Db, ['status']), /Database schema is up to date/);
+  assert.match(runPrisma(partial14Db, ['deploy']), /No pending migrations/);
+  {
+    const check = new DatabaseSync(partial14Db);
+    assert.equal(check.prepare('SELECT COUNT(*) AS n FROM "TicketStub"').get()?.n, 1);
+    check.close();
+  }
+
+  // E) Legacy pre-baseline DB with half-applied consecutiveFailures column (no _prisma_migrations)
+  const halfDir = mkdtempSync(join(tmpdir(), 'temby-mig-half-'));
+  const halfDb = join(halfDir, 'cinema.db');
+  {
+    const sqlite = new DatabaseSync(halfDb);
+    for (const dir of readdirSync(migrationsDir).sort()) {
+      if (dir === 'migration_lock.toml' || dir >= '202612250001') continue;
+      sqlite.exec(readFileSync(join(migrationsDir, dir, 'migration.sql'), 'utf8'));
+    }
+    sqlite.exec(`ALTER TABLE "SyncState" ADD COLUMN "consecutiveFailures" INTEGER NOT NULL DEFAULT 0;`);
+    sqlite.exec(`
+      INSERT INTO "Owner" ("id","traktUserId","username","timezone","createdAt","updatedAt") VALUES ('o1','u1','alice','Asia/Shanghai',1,1);
+      INSERT INTO "SyncState" ("ownerId","status","completedPage","completedCount","consecutiveFailures") VALUES ('o1','failed',0,0,3);
+    `);
+    sqlite.close();
+  }
+  const resHalf = runStartupMigrations(`file:${halfDb}`, migrationsDir);
+  assert.equal(resHalf.baselined.length, 7);
+  assert.deepEqual(resHalf.applied, ['202612250001_episode_index_and_perf']);
+  assert.match(runPrisma(halfDb, ['deploy']), /No pending migrations/);
+  {
+    const check = new DatabaseSync(halfDb);
+    const row = check.prepare('SELECT "consecutiveFailures", "dataVersion" FROM "SyncState" WHERE "ownerId" = ?').get('o1');
+    assert.equal(row?.consecutiveFailures, 3);
+    assert.equal(row?.dataVersion, 0);
+    check.close();
+  }
+
+  // F) Unfinished migration row must fail loudly instead of silently skipping
+  {
+    const sqlite = new DatabaseSync(halfDb);
+    sqlite.exec(`INSERT INTO "_prisma_migrations" ("id","checksum","finished_at","migration_name","started_at","applied_steps_count") VALUES ('bad-1','00',NULL,'209901010001_broken',1,0);`);
+    sqlite.close();
+  }
+  assert.throws(() => runStartupMigrations(`file:${halfDb}`, migrationsDir), /Unfinished Prisma migration/);
+
+  for (const dir of [freshDir, cliDir, partial13Dir, partial14Dir, halfDir]) {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('readTrakt retries interrupted response body stream reads', async () => {
@@ -663,4 +754,253 @@ test('dateKey fast-path, localMinute cache, and reconcileArchive field comparato
     mutate(next);
     assert.notEqual(reconcileArchive(base, next), base);
   }
+});
+
+test('reconcileBatchHistory enforces exact ID priority, unique 1-to-1 slot fallback, and sync.ts verifies slot fallback without full rescan', async () => {
+  const { reconcileBatchHistory } = await import('./server/batch-history-state');
+  const { syncOwner } = await import('./server/sync');
+  const watchedAt = new Date('2026-01-10T12:00:00.000Z');
+  const show = { title: 'Fallback Show 800', year: 2025, ids: { trakt: 800 } };
+
+  await db.media.create({ data: { id: 'show:800', kind: 'episode', originalTitle: 'Fallback Show 800' } });
+  await db.episode.createMany({
+    data: [
+      { id: '8001', showId: 'show:800', season: 1, number: 1, runtime: 40 },
+      { id: '8002', showId: 'show:800', season: 1, number: 1, runtime: 40 },
+      { id: '8003', showId: 'show:800', season: 1, number: 2, runtime: 40 },
+      { id: '8004', showId: 'show:800', season: 1, number: 3, runtime: 40 },
+      { id: '8005', showId: 'show:800', season: 1, number: 3, runtime: 40 },
+      { id: '8006', showId: 'show:800', season: 1, number: 4, runtime: 40 },
+    ],
+  });
+  await db.watchEvent.createMany({
+    data: [
+      // S1E1: single event matching exact ID 8001
+      { id: '9101', ownerId, mediaId: 'show:800', episodeId: '8001', watchedAt, importedAt: new Date(Date.now() - 5000) },
+      // S1E2: single event with ID 8003 (for two competing different-ID pending intents -> both stay pending)
+      { id: '9102', ownerId, mediaId: 'show:800', episodeId: '8003', watchedAt, importedAt: new Date(Date.now() - 5000) },
+      // S1E3: two events in same minute with different episode IDs (ambiguous for single alt-ID pending intent)
+      { id: '9103', ownerId, mediaId: 'show:800', episodeId: '8004', watchedAt, importedAt: new Date(Date.now() - 5000) },
+      { id: '9104', ownerId, mediaId: 'show:800', episodeId: '8005', watchedAt: new Date(watchedAt.getTime() + 15_000), importedAt: new Date(Date.now() - 4000) },
+      // S1E4: single event already claimed by an earlier confirmed intent
+      { id: '9105', ownerId, mediaId: 'show:800', episodeId: '8006', watchedAt, importedAt: new Date(Date.now() - 5000) },
+    ],
+  });
+
+  // Case 1: exact ID intent (8001) + different-ID intent (8002) for same slot/minute -> exact wins, alt stays pending
+  const iExact = await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8001', showTraktId: '800', season: 1, episode: 1, watchedAt, timezone: 'UTC', title: 'S1E1 exact', status: 'batch_pending', sentAt: new Date() },
+  });
+  const iAltCompete = await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8002', showTraktId: '800', season: 1, episode: 1, watchedAt, timezone: 'UTC', title: 'S1E1 alt', status: 'batch_pending', sentAt: new Date() },
+  });
+  // Case 2: two pending intents with different IDs vs ONE remote event (S1E2) -> BOTH stay pending
+  const iTwoA = await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8901', showTraktId: '800', season: 1, episode: 2, watchedAt, timezone: 'UTC', title: 'S1E2 A', status: 'batch_pending', sentAt: new Date() },
+  });
+  const iTwoB = await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8902', showTraktId: '800', season: 1, episode: 2, watchedAt, timezone: 'UTC', title: 'S1E2 B', status: 'batch_pending', sentAt: new Date() },
+  });
+  // Case 3: one pending intent vs TWO remote events in same minute (S1E3) -> stays pending
+  const iMultiEv = await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8903', showTraktId: '800', season: 1, episode: 3, watchedAt, timezone: 'UTC', title: 'S1E3 ambig', status: 'uncertain', sentAt: new Date() },
+  });
+  // Case 4: one pending intent vs ONE remote event already bound to a confirmed intent (S1E4) -> stays pending
+  await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8006', showTraktId: '800', season: 1, episode: 4, watchedAt, timezone: 'UTC', title: 'S1E4 bound', status: 'confirmed', remoteEventId: '9105', confirmedAt: new Date(Date.now() - 86400_000), sentAt: new Date() },
+  });
+  const iClaimed = await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8904', showTraktId: '800', season: 1, episode: 4, watchedAt, timezone: 'UTC', title: 'S1E4 dup', status: 'uncertain', sentAt: new Date() },
+  });
+
+  assert.equal(await reconcileBatchHistory(db, ownerId), 1);
+  assert.equal((await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iExact.id } })).status, 'confirmed');
+  assert.equal((await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iExact.id } })).remoteEventId, '9101');
+  assert.equal((await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iAltCompete.id } })).status, 'batch_pending');
+  assert.equal((await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iTwoA.id } })).status, 'batch_pending');
+  assert.equal((await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iTwoB.id } })).status, 'batch_pending');
+  assert.equal((await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iMultiEv.id } })).status, 'uncertain');
+  assert.equal((await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iClaimed.id } })).status, 'uncertain');
+
+  // Case 5: unique 1-to-1 slot fallback confirms, and incremental syncOwner verifies it via /sync/history/shows/800 without full rescan.
+  await db.manualHistoryIntent.deleteMany({ where: { id: { in: [iAltCompete.id, iTwoA.id, iTwoB.id, iMultiEv.id, iClaimed.id] } } });
+  const uniqueFallbackAt = new Date('2026-01-05T12:00:00.000Z');
+  await db.episode.create({ data: { id: '8007', showId: 'show:800', season: 2, number: 1, runtime: 42 } });
+  await db.watchEvent.create({ data: { id: '9201', ownerId, mediaId: 'show:800', episodeId: '8007', watchedAt: uniqueFallbackAt, importedAt: new Date(Date.now() - 2000) } });
+  const iFallback = await db.manualHistoryIntent.create({
+    data: { ownerId, kind: 'episode', targetTraktId: '8999', showTraktId: '800', season: 2, episode: 1, watchedAt: uniqueFallbackAt, timezone: 'UTC', title: 'S2E1 fallback', status: 'batch_pending', sentAt: new Date() },
+  });
+  assert.equal(await reconcileBatchHistory(db, ownerId), 1);
+  const confirmedFallback = await db.manualHistoryIntent.findUniqueOrThrow({ where: { id: iFallback.id } });
+  assert.equal(confirmedFallback.status, 'confirmed');
+  assert.equal(confirmedFallback.remoteEventId, '9201');
+
+  const prevSuccessAt = new Date(Date.now() - 10_000);
+  const reconciledAt = new Date(Date.now() - 60_000);
+  await db.syncState.create({
+    data: {
+      ownerId,
+      status: 'complete',
+      mode: 'recent',
+      capturedActivity: 'act-before-800',
+      lastActivityAt: prevSuccessAt,
+      lastSuccessfulAt: prevSuccessAt,
+      lastCheckedAt: prevSuccessAt,
+      lastReconciledAt: reconciledAt,
+      snapshotAt: prevSuccessAt,
+    },
+  });
+  const totalEvents = await db.watchEvent.count({ where: { ownerId } });
+  const requestedPaths: string[] = [];
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    requestedPaths.push(u.pathname + u.search);
+    if (u.pathname === '/sync/last_activities') return Response.json({ all: 'act-after-800' });
+    if (u.pathname === '/sync/history' && u.searchParams.has('start_at')) {
+      return Response.json([], { headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '0', 'X-Pagination-Item-Count': '0' } });
+    }
+    if (u.pathname === '/sync/history') {
+      return Response.json([{ id: '9201', watched_at: uniqueFallbackAt.toISOString(), type: 'episode', show, episode: { ids: { trakt: 8007 }, season: 2, number: 1 } }], {
+        headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': String(totalEvents), 'X-Pagination-Item-Count': String(totalEvents) },
+      });
+    }
+    if (u.pathname === '/sync/history/shows/800') {
+      return Response.json([
+        { id: '9101', watched_at: watchedAt.toISOString(), type: 'episode', show, episode: { ids: { trakt: 8001 }, season: 1, number: 1 } },
+        { id: '9201', watched_at: uniqueFallbackAt.toISOString(), type: 'episode', show, episode: { ids: { trakt: 8007 }, season: 2, number: 1 } },
+      ], {
+        headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '1', 'X-Pagination-Item-Count': '2' },
+      });
+    }
+    throw new Error('Unexpected fetch: ' + u.href);
+  };
+  const syncRes = await syncOwner(ownerId);
+  assert.deepEqual(syncRes, { complete: true, total: 0 });
+  assert.ok(requestedPaths.some(p => p.startsWith('/sync/history/shows/800')));
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).mode, 'recent');
+});
+
+test('dataVersion & ETag stay consistent across catalog poster update, episode runtime update, unchanged stale refresh, and earlier in-place watchedAt edits', async () => {
+  const { catalogItem } = await import('./server/catalog');
+  const { hydrateMetadata } = await import('./server/metadata');
+  const { syncOwner } = await import('./server/sync');
+  const { importShowHistory } = await import('./server/season-history');
+  const { archiveEtag } = await import('./server/archive');
+  const { createSession } = await import('./server/session');
+  const archiveRoute = await import('../app/api/archive/route');
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const { createHash } = await import('node:crypto');
+
+  const session = await createSession(ownerId);
+  const posterUrlRaw = 'https://walter-r2.trakt.tv/poster-update-901.jpg';
+  const posterFile = createHash('sha256').update(posterUrlRaw).digest('hex') + '.webp';
+  mkdirSync(join(root, 'posters'), { recursive: true });
+  writeFileSync(join(root, 'posters', posterFile), Buffer.from('RIFF0000WEBPVP8 '));
+
+  await db.media.createMany({
+    data: [
+      { id: 'movie:901', kind: 'movie', originalTitle: 'Poster Film 901', chineseTitle: '海报片901', year: 2024, runtime: 100, rating: 7.5, description: '已有简介', posterPath: null, metadataAt: new Date('2020-01-01T00:00:00Z') },
+      { id: 'show:902', kind: 'episode', originalTitle: 'Runtime Show 902', chineseTitle: '时长剧902', year: 2024, runtime: 45, rating: 8.0, description: '剧集简介', airedEpisodes: 2, metadataAt: new Date('2026-12-25T00:00:00Z') },
+    ],
+  });
+  await db.episode.create({ data: { id: '9021', showId: 'show:902', season: 1, number: 1, title: 'Ep 1', runtime: null } });
+  const tEarly = new Date('2025-01-10T10:00:00.000Z');
+  const tLate = new Date('2026-06-10T10:00:00.000Z');
+  await db.watchEvent.createMany({
+    data: [
+      { id: '9901', ownerId, mediaId: 'movie:901', watchedAt: tEarly, action: 'watch', importedAt: tLate },
+      { id: '9902', ownerId, mediaId: 'show:902', episodeId: '9021', watchedAt: tLate, action: 'watch', importedAt: tLate },
+    ],
+  });
+  await db.syncState.create({
+    data: { ownerId, status: 'complete', mode: 'recent', dataVersion: 1, lastSuccessfulAt: tLate, lastReconciledAt: tLate, capturedActivity: 'dv-init' },
+  });
+
+  // 1) catalogItem in-place posterPath update increments dataVersion & busts ETag; repeated identical poster is a no-op.
+  const etag0 = await archiveEtag(ownerId, session.csrf);
+  const dv0 = (await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion;
+  await catalogItem('movie', { ids: { trakt: 901 }, title: 'Poster Film 901', year: 2024, images: { poster: [posterUrlRaw] } });
+  const dv1 = (await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion;
+  assert.equal(dv1, dv0 + 1);
+  const etag1 = await archiveEtag(ownerId, session.csrf);
+  assert.notEqual(etag1, etag0);
+  const res1 = await archiveRoute.GET(new Request('https://fixes.test/api/archive', {
+    headers: { cookie: `cinema_session=${session.token}`, 'if-none-match': etag0 },
+  }));
+  assert.equal(res1.status, 200);
+  const body1 = (await res1.json()) as { works: { id: string; poster: string }[] };
+  assert.ok(body1.works.find(w => w.id === 'movie:901')?.poster.startsWith('/api/poster?id=movie%3A901&v='));
+  await catalogItem('movie', { ids: { trakt: 901 }, title: 'Poster Film 901', year: 2024, images: { poster: [posterUrlRaw] } });
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dv1);
+
+  // 2) hydrateMetadata: unchanged stale Media refresh does NOT increment dataVersion; episode runtime update DOES atomically.
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/movies/901') {
+      return Response.json({ title: 'Poster Film 901', year: 2024, runtime: 100, rating: 7.5, votes: 100, overview: '已有简介', ids: { tmdb: null }, images: { poster: [posterUrlRaw] } });
+    }
+    if (u.pathname === '/shows/902/seasons/1/episodes/1') {
+      return Response.json({ season: 1, number: 1, title: 'Ep 1', runtime: 53 });
+    }
+    return Response.json({});
+  };
+  await hydrateMetadata(ownerId, 1);
+  const dv2 = (await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion;
+  assert.equal(dv2, dv1 + 1, 'only episode runtime change should bump dataVersion, not unchanged media refresh');
+  assert.equal((await db.episode.findUniqueOrThrow({ where: { id: '9021' } })).runtime, 53);
+  const etag2 = await archiveEtag(ownerId, session.csrf);
+  assert.notEqual(etag2, etag1);
+
+  // 3) In-place watchedAt edit to an earlier date (keeping eventCount, maxWatchedAt, maxImportedAt unchanged) busts ETag via syncOwner & importShowHistory.
+  const tEarlier1 = '2024-12-01T08:00:00.000Z';
+  const movie901 = { title: 'Poster Film 901', year: 2024, ids: { trakt: 901 } };
+  const show902 = { title: 'Runtime Show 902', year: 2024, ids: { trakt: 902 } };
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/sync/last_activities') return Response.json({ all: 'dv-edit-1' });
+    if (u.pathname === '/sync/history') {
+      return Response.json([
+        { id: '9902', watched_at: tLate.toISOString(), action: 'watch', type: 'episode', show: show902, episode: { ids: { trakt: 9021 }, season: 1, number: 1, runtime: 53 } },
+        { id: '9901', watched_at: tEarlier1, action: 'watch', type: 'movie', movie: movie901 },
+      ], { headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '1', 'X-Pagination-Item-Count': '2' } });
+    }
+    throw new Error('Unexpected fetch: ' + u.href);
+  };
+  assert.deepEqual(await syncOwner(ownerId, true), { complete: true, total: 2 });
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dv2 + 1);
+  const etag3 = await archiveEtag(ownerId, session.csrf);
+  assert.notEqual(etag3, etag2);
+  const res3 = await archiveRoute.GET(new Request('https://fixes.test/api/archive', {
+    headers: { cookie: `cinema_session=${session.token}`, 'if-none-match': etag2 },
+  }));
+  assert.equal(res3.status, 200);
+  const body3 = (await res3.json()) as { events: { id: string; watchedAt: string | null }[] };
+  assert.equal(body3.events.find(e => e.id === '9901')?.watchedAt, tEarlier1);
+
+  // Also check importShowHistory updating action-only does NOT bump dataVersion, while episodeId/watchedAt edit DOES.
+  const dvBeforeShow = (await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion;
+  let showWatchedAt = tLate.toISOString();
+  let showAction = 'scrobble';
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/sync/history/shows/902') {
+      return Response.json([{ id: '9902', watched_at: showWatchedAt, action: showAction, type: 'episode', show: show902, episode: { ids: { trakt: 9021 }, season: 1, number: 1, runtime: 53 } }], {
+        headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '1', 'X-Pagination-Item-Count': '1' },
+      });
+    }
+    throw new Error('Unexpected fetch: ' + u.href);
+  };
+  await importShowHistory(ownerId, '902');
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dvBeforeShow);
+  showWatchedAt = '2026-06-09T10:00:00.000Z';
+  await importShowHistory(ownerId, '902');
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dvBeforeShow + 1);
+  const etag4 = await archiveEtag(ownerId, session.csrf);
+  assert.notEqual(etag4, etag3);
+  const res4 = await archiveRoute.GET(new Request('https://fixes.test/api/archive', {
+    headers: { cookie: `cinema_session=${session.token}`, 'if-none-match': etag3 },
+  }));
+  assert.equal(res4.status, 200);
+  const body4 = (await res4.json()) as { events: { id: string; watchedAt: string | null }[] };
+  assert.equal(body4.events.find(e => e.id === '9902')?.watchedAt, showWatchedAt);
 });
