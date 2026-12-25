@@ -171,9 +171,11 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
  if(!leaseToken)return {busy:true};
  let runId='';
  let prevCheckedMs=0;
+ let prevFailures=0;
  try {
   let state=await db.syncState.findUniqueOrThrow({where:{ownerId}});
   prevCheckedMs=state.lastCheckedAt?.getTime()??0;
+  prevFailures=state.consecutiveFailures??0;
   if(!forceFull&&state.retryAt&&state.retryAt.getTime()>Date.now())return {deferred:true};
   const activity=activityStamp((await ownerRead(ownerId,'/sync/last_activities')).data);
   const checkedAt=new Date(Math.max(Date.now(),prevCheckedMs+1));
@@ -183,7 +185,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
    const full=forceFull||!state.lastSuccessfulAt||!state.lastReconciledAt||Date.now()-state.lastReconciledAt.getTime()>DAY;
    if(!full&&state.status==='complete'&&state.capturedActivity===activity){
     await withOwnerLease(ownerId,leaseToken,async tx=>{
-     await tx.syncState.update({where:{ownerId},data:{lastCheckedAt:checkedAt,...(state.errorCode||state.retryAt?{errorCode:null,retryAt:null}:{})}});
+     await tx.syncState.update({where:{ownerId},data:{lastCheckedAt:checkedAt,...(state.errorCode||state.retryAt||prevFailures?{errorCode:null,retryAt:null,consecutiveFailures:0}:{})}});
      await reconcileBatchHistory(tx,ownerId);
     });
     prevCheckedMs=checkedAt.getTime();
@@ -397,7 +399,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
    }
    if(countMismatch||deletedInWindow>0||(offWindowSuspicious&&!explainedByManual)){
     // Force a full reconciliation on the next tick; lease stays held until finally so overlapping callers cannot enter early.
-    await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'pending',runId:null,lastReconciledAt:null,mode:'full',completedCount:0,expectedCount:null}}));
+    await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'pending',runId:null,lastReconciledAt:null,mode:'full',completedPage:0,completedCount:0,expectedCount:null,retryAt:null}}));
     return {reconcileRequired:true};
    }
   }
@@ -409,16 +411,24 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
    ]);
    const maxConfirmedAt=confirmedAgg._max.confirmedAt?.getTime()??0;
    const maxEditUpdatedAt=editAgg._max.updatedAt?.getTime()??0;
-   await tx.syncState.update({where:{ownerId},data:{status:'complete',mode:full?'full':'recent',runId:null,lastSuccessfulAt:new Date(Math.max(Date.now(),state.snapshotAt?.getTime()??0,(state.lastSuccessfulAt?.getTime()??0)+1,maxConfirmedAt?maxConfirmedAt+1:0,maxEditUpdatedAt?maxEditUpdatedAt+1:0)),errorCode:null,retryAt:null}});
+   await tx.syncState.update({where:{ownerId},data:{status:'complete',mode:full?'full':'recent',runId:null,lastSuccessfulAt:new Date(Math.max(Date.now(),state.snapshotAt?.getTime()??0,(state.lastSuccessfulAt?.getTime()??0)+1,maxConfirmedAt?maxConfirmedAt+1:0,maxEditUpdatedAt?maxEditUpdatedAt+1:0)),errorCode:null,retryAt:null,consecutiveFailures:0}});
   });
   return {complete:true,total};
  }catch(error){
   const code=safeError(error);
   if(code==='SYNC_BUSY')return {busy:true};
-  const rawRetry=error instanceof TraktError&&Number.isFinite(error.retryAfter)?error.retryAfter:60;
-  const retry=Math.min(86400,Math.max(60,Math.ceil(rawRetry)));
+  const nextFailures=prevFailures+1;
+  let retry:number;
+  if(error instanceof TraktError&&error.status===429){
+   const rawRetry=Number.isFinite(error.retryAfter)?error.retryAfter:60;
+   retry=Math.min(86400,Math.max(60,Math.ceil(rawRetry)));
+  }else if(code==='HISTORY_CHANGED'){
+   retry=Math.min(600,60*2**Math.min(nextFailures-1,3));
+  }else{
+   retry=Math.min(3600,60*2**Math.min(nextFailures-1,6));
+  }
   try{
-   await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'failed',lastCheckedAt:new Date(Math.max(Date.now(),prevCheckedMs+1)),errorCode:code,retryAt:new Date(Date.now()+retry*1000),...(['HISTORY_CHANGED','PAGINATION_INCOMPLETE'].includes(code)?{runId:null}: {})}}));
+   await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'failed',lastCheckedAt:new Date(Math.max(Date.now(),prevCheckedMs+1)),errorCode:code,consecutiveFailures:nextFailures,retryAt:new Date(Date.now()+retry*1000),...(['HISTORY_CHANGED','PAGINATION_INCOMPLETE','PAGINATION_INVALID'].includes(code)?{runId:null}:{})}}));
   }catch(leaseError){
    if(leaseError instanceof Error&&leaseError.message==='SYNC_BUSY')return {busy:true};
    throw leaseError;

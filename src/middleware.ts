@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from 'next/server';
 // accepting mutations. Enabled only on the retained source instance.
 export function middleware(request: NextRequest) {
   if (process.env.SOURCE_ARCHIVE_MODE !== 'true') return NextResponse.next();
-  const safeRead = request.method === 'GET' && ['/api/archive', '/api/avatar', '/api/poster'].includes(request.nextUrl.pathname);
+  const safeRead = request.method === 'GET' && ['/api/archive', '/api/avatar', '/api/poster', '/api/ticket', '/api/sync'].includes(request.nextUrl.pathname);
   if (safeRead) return NextResponse.next();
   return NextResponse.json({ error: 'SOURCE_ARCHIVE_MODE' }, {
     status: 503,

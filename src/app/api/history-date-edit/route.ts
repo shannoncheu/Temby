@@ -22,7 +22,9 @@ export async function POST(request:Request){try{
   return privateJson({operation},operation.status==='queued'?202:200);
  }
  if(body.action==='abandon'&&body.confirmed===true&&typeof body.id==='string'&&/^[a-f0-9-]{36}$/.test(body.id)){
-  return privateJson({operation:await abandonDateEdit(session.ownerId,body.id)});
+  const operation=await abandonDateEdit(session.ownerId,body.id);
+  try{after(async()=>{await executeManualSync(session.ownerId,'full').catch(()=>{});});}catch{}
+  return privateJson({operation});
  }
  if(body.action==='confirm'&&body.confirmed===true&&typeof body.id==='string'&&/^[a-f0-9-]{36}$/.test(body.id)){
   const operation=await confirmDateEdit(session.ownerId,body.id);after(async()=>{const res=await drainDateEdit(session.ownerId);if(res.completed)await executeManualSync(session.ownerId,'latest').catch(()=>{});});return privateJson({operation},202);
@@ -30,6 +32,8 @@ export async function POST(request:Request){try{
  throw Error('CONFIRMATION_REQUIRED');
 }catch(e){
  const code=e instanceof Error?e.message:'';
+ if(code==='REMOTE_CHECK_FAILED')return privateJson({error:code},502);
+ if(code==='AMBIGUOUS_REMOTE_RESULT')return privateJson({error:code},409);
  const known=['INVALID_INPUT','EVENT_NOT_FOUND','DATE_EDIT_BUSY','TOO_MANY_RECORDS','RELEASE_DATE_UNAVAILABLE','INVALID_TIMEZONE','INVALID_TIME','FUTURE_TIME','NONEXISTENT_LOCAL_TIME','AMBIGUOUS_LOCAL_TIME','DRAFT_EXPIRED','WRITES_DISABLED','CONFIRMATION_REQUIRED','DATE_EDIT_IN_PROGRESS'];
  return known.includes(code)?privateJson({error:code},400):apiFailure(e);
 }}

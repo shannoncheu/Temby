@@ -23,10 +23,22 @@ function clientKey(request:Request){
  const forwarded=request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
  return normalizeIpKey(forwarded||request.headers.get('x-real-ip')||'unknown');
 }
+const BUCKET_CAP=5000;
 function throttled(key:string,now=Date.now()){
- if(buckets.size>5000)for(const [k,v] of buckets)if(v.reset<=now)buckets.delete(k);
  const bucket=buckets.get(key);
- if(!bucket||bucket.reset<=now){buckets.set(key,{count:1,reset:now+WINDOW_MS});return false;}
+ if(!bucket||bucket.reset<=now){
+  if(buckets.has(key))buckets.delete(key);
+  if(buckets.size>=BUCKET_CAP){
+   for(const [k,v] of buckets)if(v.reset<=now)buckets.delete(k);
+   while(buckets.size>=BUCKET_CAP){
+    const oldest=buckets.keys().next().value;
+    if(oldest===undefined)break;
+    buckets.delete(oldest);
+   }
+  }
+  buckets.set(key,{count:1,reset:now+WINDOW_MS});
+  return false;
+ }
  bucket.count++;return bucket.count>PER_CLIENT;
 }
 export async function GET(request:Request) {

@@ -134,6 +134,9 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
   const [dateEditEvent, setDateEditEvent] = useState<WatchEvent | null>(null);
   const [section, setSection] = useState('首页');
   const [timeZone, setTimeZone] = useState(initialData.owner.timezone);
+  useEffect(() => {
+    setTimeZone(prev => (prev === data.owner.timezone ? prev : data.owner.timezone));
+  }, [data.owner.timezone]);
   const [year, setYear] = useState<number | 'all'>(() =>
     Number(dateKey(new Date().toISOString(), initialData.owner.timezone).slice(0, 4))
   );
@@ -660,7 +663,7 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
         }
         return;
       }
-      const baseline = payload.sync ?? data.sync;
+      const baseline = payload.sync ?? latestSyncRef.current;
       const now = Date.now();
       syncProgressRef.current = { key: syncProgressKey(baseline), at: now };
       updatePendingSync({
@@ -684,7 +687,12 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
 
   async function signOut(revoke = false) {
     try {
-      await mutate(revoke ? '/api/auth/revoke' : '/api/auth/logout');
+      const response = await mutate(revoke ? '/api/auth/revoke' : '/api/auth/logout');
+      if (revoke) {
+        const result = (await response.json().catch(() => ({}))) as { remoteRevoked?: boolean };
+        window.location.href = result.remoteRevoked === false ? '/login?notice=local_revoked' : '/login';
+        return;
+      }
       window.location.href = '/login';
     } catch {
       setActionStatus('退出或撤销失败，请稍后重试');

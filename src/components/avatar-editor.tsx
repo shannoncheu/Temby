@@ -21,15 +21,25 @@ export function AvatarEditor({ csrf, onSaved }: { csrf: string; onSaved: () => v
       setImage(null);
       return;
     }
+    let cancelled = false;
     const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => setImage(img);
+    img.onload = () => {
+      if (!cancelled) setImage(img);
+    };
     img.onerror = () => {
-      setStatus('无法解码这张图片');
-      setFile(null);
+      if (!cancelled) {
+        setStatus('无法解码这张图片');
+        setFile(null);
+      }
     };
     img.src = url;
-    return () => URL.revokeObjectURL(url);
+    return () => {
+      cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+      URL.revokeObjectURL(url);
+    };
   }, [file]);
 
   function crop() {
@@ -88,12 +98,18 @@ export function AvatarEditor({ csrf, onSaved }: { csrf: string; onSaved: () => v
     setDragging(false);
   }
 
-  function onWheel(e: React.WheelEvent<HTMLCanvasElement>) {
-    if (!image || busy) return;
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.15 : -0.15;
-    setZoom(z => Math.max(1, Math.min(4, Number((z + delta).toFixed(2)))));
-  }
+  useEffect(() => {
+    const el = canvas.current;
+    if (!el || !image) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (busy) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.15 : -0.15;
+      setZoom(z => Math.max(1, Math.min(4, Number((z + delta).toFixed(2)))));
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [image, busy]);
 
   async function save(reset = false) {
     setBusy(true);
@@ -184,7 +200,6 @@ export function AvatarEditor({ csrf, onSaved }: { csrf: string; onSaved: () => v
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
-            onWheel={onWheel}
           />
           <span className="avatar-crop-hint">直接拖动头像调整位置 · 滚轮或滑块缩放</span>
           <label className="avatar-zoom-row">

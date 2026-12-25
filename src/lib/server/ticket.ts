@@ -359,8 +359,10 @@ export async function ticketImage(input: Buffer, mime: string) {
         .removeAlpha()
         .raw()
         .toBuffer({ resolveWithObject: true });
-      let workingData = base.data;
-      let rawOpts = { width: base.info.width, height: base.info.height, channels: 3 as const };
+      const baseData = base.data;
+      const baseOpts = { width: base.info.width, height: base.info.height, channels: 3 as const };
+      let workingData: Buffer | null = baseData;
+      let rawOpts = baseOpts;
       let autoCropped = false;
       let finalPipeline: Sharp | null = null;
 
@@ -374,17 +376,23 @@ export async function ticketImage(input: Buffer, mime: string) {
             .removeAlpha()
             .raw()
             .toBuffer({ resolveWithObject: true });
-          workingData = rotated.data;
-          rawOpts = { width: rotated.info.width, height: rotated.info.height, channels: 3 as const };
-          const secondPass = await segmentTicket(workingData, rawOpts);
-          finalPipeline = sharp(workingData, { raw: rawOpts, ...LIMIT_OPTS });
-          if (secondPass) finalPipeline = finalPipeline.extract(secondPass.box);
+          const rotatedData = rotated.data;
+          const rotatedOpts = { width: rotated.info.width, height: rotated.info.height, channels: 3 as const };
+          const secondPass = await segmentTicket(rotatedData, rotatedOpts);
+          if (secondPass) {
+            workingData = null;
+            finalPipeline = sharp(rotatedData, { raw: rotatedOpts, ...LIMIT_OPTS }).extract(secondPass.box);
+          } else {
+            // Avoid saving dark rotation filler triangles when post-rotation segmentation fails.
+            finalPipeline = sharp(baseData, { raw: baseOpts, ...LIMIT_OPTS }).extract(firstPass.box);
+          }
         } else {
-          finalPipeline = sharp(workingData, { raw: rawOpts, ...LIMIT_OPTS }).extract(firstPass.box);
+          finalPipeline = sharp(baseData, { raw: baseOpts, ...LIMIT_OPTS }).extract(firstPass.box);
         }
       } else {
-        finalPipeline = sharp(workingData, { raw: rawOpts, ...LIMIT_OPTS });
+        finalPipeline = sharp(baseData, { raw: baseOpts, ...LIMIT_OPTS });
       }
+      workingData = null;
 
       const resized = finalPipeline.resize({ width: 1080, height: 1080, fit: 'inside', withoutEnlargement: true });
       const [masterBuffer, buffer] = await Promise.all([

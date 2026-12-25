@@ -16,7 +16,8 @@ export async function POST(request: Request) {
   const target = seasonTarget(body);
   if (body.action === 'preview') return privateJson(await previewSeason(session.ownerId, target));
   if (body.action === 'verify') {
-   const res = await verifySeasonPending(session.ownerId, target);
+   const includePreview = body.includePreview !== false;
+   const res = await verifySeasonPending(session.ownerId, target, includePreview);
    if (res.confirmedCount > 0) {
     after(async () => { await executeManualSync(session.ownerId, 'latest'); });
    }

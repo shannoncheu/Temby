@@ -50,10 +50,15 @@ export function planSeason(
   numbers.add(key);
   const normalizedAny = parseFirstAiredMinute(episode.first_aired);
   const released = releasedMinuteIso(episode.first_aired, now);
+  const epSlot = 'S' + episodeSeason + 'E' + number;
   if (watched.has(key)) alreadyWatched++;
-  else if (reserved.has(id) || (normalizedAny && reserved.has(id + '@' + normalizedAny))) {
+  else if (
+   reserved.has(id) ||
+   reserved.has(epSlot) ||
+   (normalizedAny && (reserved.has(id + '@' + normalizedAny) || reserved.has(epSlot + '@' + normalizedAny)))
+  ) {
    pending++;
-   if (batchPendingIds.has(id)) batchPending++;
+   if (batchPendingIds.has(id) || batchPendingIds.has(epSlot)) batchPending++;
   }
   else if (!released) unavailable++;
   else plan.push({ id, season: episodeSeason, number, watchedAt: released });
@@ -75,7 +80,7 @@ async function loadPlan(ownerId: string, { showId, season }: Target, token: stri
   }),
   db.manualHistoryIntent.findMany({
    where: { ownerId, showTraktId: showId, season: season === 'all' ? { gt: 0 } : season },
-   select: { targetTraktId: true, watchedAt: true, status: true, sentAt: true, updatedAt: true },
+   select: { targetTraktId: true, season: true, episode: true, watchedAt: true, status: true, sentAt: true, updatedAt: true },
   }),
  ]);
  const seasons = object(progress.data).seasons;
@@ -112,8 +117,22 @@ async function loadPlan(ownerId: string, { showId, season }: Target, token: stri
   if (!row.sentAt && ['draft', 'retryable'].includes(row.status) && row.updatedAt.getTime() < expiredCutoff) return false;
   return true;
  });
- const reserved = new Set(activeIntents.flatMap(row => [row.targetTraktId + '@' + row.watchedAt.toISOString(), ...(row.sentAt ? [row.targetTraktId] : [])]));
- const batchPendingIds = new Set(intents.filter(row => row.status === 'batch_pending').map(row => row.targetTraktId));
+ const reserved = new Set(activeIntents.flatMap(row => {
+  const ts = row.watchedAt.toISOString();
+  const keys = [row.targetTraktId + '@' + ts];
+  if (row.sentAt) keys.push(row.targetTraktId);
+  if (row.season !== null && row.episode !== null) {
+   const slot = 'S' + row.season + 'E' + row.episode;
+   keys.push(slot + '@' + ts);
+   if (row.sentAt) keys.push(slot);
+  }
+  return keys;
+ }));
+ const batchPendingIds = new Set(intents.filter(row => row.status === 'batch_pending').flatMap(row => {
+  const keys = [row.targetTraktId];
+  if (row.season !== null && row.episode !== null) keys.push('S' + row.season + 'E' + row.episode);
+  return keys;
+ }));
  return planSeason(episodeRows, season, watched, reserved, Date.now(), batchPendingIds);
 }
 
@@ -215,7 +234,11 @@ export async function syncShowBatchHistory(ownerId: string, showId: string) {
  }
 }
 
-export async function verifySeasonPending(ownerId: string, target: Target) {
+type SeasonPreview = Awaited<ReturnType<typeof previewSeason>>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview?: true): Promise<{ confirmedCount: number; preview: SeasonPreview }>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview: false): Promise<{ confirmedCount: number }>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview: boolean): Promise<{ confirmedCount: number; preview?: SeasonPreview }>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview = true): Promise<{ confirmedCount: number; preview?: SeasonPreview }> {
  if (await db.historyDateEdit.findFirst({ where: { activeOwnerKey: ownerId } })) throw new Error('SYNC_BUSY');
  const lease = await acquireOwnerLease(ownerId, SYNC_LEASE_MS);
  if (!lease) throw new Error('SYNC_BUSY');
@@ -227,6 +250,7 @@ export async function verifySeasonPending(ownerId: string, target: Target) {
  } finally {
   await releaseOwnerLease(ownerId, lease);
  }
+ if (!includePreview) return { confirmedCount };
  const preview = await previewSeason(ownerId, target);
  return { confirmedCount, preview };
 }

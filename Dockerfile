@@ -14,6 +14,8 @@ RUN groupadd --system --gid 1001 cinema && useradd --system --uid 1001 --gid cin
 COPY --from=build --chown=cinema:cinema /app/.next/standalone ./
 COPY --from=build --chown=cinema:cinema /app/.next/static ./.next/static
 COPY --from=build --chown=cinema:cinema /app/public ./public
+COPY --from=build --chown=cinema:cinema /app/prisma/migrations ./prisma/migrations
+COPY --from=build --chown=cinema:cinema /app/scripts/docker-entrypoint.mjs ./docker-entrypoint.mjs
 USER cinema
 EXPOSE 3000
-CMD ["node", "server.js"]
+CMD ["node", "docker-entrypoint.mjs"]

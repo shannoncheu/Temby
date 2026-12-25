@@ -16,6 +16,13 @@ const messages: Record<string, string> = {
   FUTURE_TIME: '不能设置未来的观看时间。',
   INVALID_TIME: '请选择有效日期。',
   INVALID_TIMEZONE: '时区无效。',
+  NONEXISTENT_LOCAL_TIME: '该时间因夏令时切换不存在，请调整时间。',
+  AMBIGUOUS_LOCAL_TIME: '该时间位于夏令时重复时段，请切换 UTC 后明确填写。',
+  DATE_EDIT_IN_PROGRESS: '任务已开始执行，无法直接取消。',
+  OPERATION_PAUSED: '任务已暂停，请刷新后查看当前状态。',
+  TRAKT_NETWORK_FAILED: '连接 Trakt 时出现网络波动，请稍后重试。',
+  TRAKT_SECURITY_CHECK: 'Trakt 暂时拦截了请求，请稍后重试。',
+  TRAKT_HTTP_429: 'Trakt 限流，任务会按要求等待后继续。',
   DRAFT_EXPIRED: '预览已过期，请重新核对。',
   WRITES_DISABLED: '日期修改暂时关闭。',
   CONFIRMATION_REQUIRED: '请先核对并勾选确认。',
@@ -96,7 +103,11 @@ export function HistoryDateDialog({
         },
       );
     } catch (e) {
-      if (isAbortError(e)) throw Error('请求超时，请稍后重新核验。');
+      if (isAbortError(e)) {
+        const timeoutErr = new Error('请求超时，请稍后重新核验。');
+        timeoutErr.name = 'AbortError';
+        throw timeoutErr;
+      }
       throw e;
     }
   }
@@ -157,6 +168,7 @@ export function HistoryDateDialog({
               setStalled(true);
             }
           }
+          setError('');
           setOperation(op);
           if (op.status === 'confirmed' || op.completed !== prev.completed) await onUpdated();
         })
@@ -318,7 +330,7 @@ export function HistoryDateDialog({
               </>
             )}
             {mode === 'custom' ? (
-              <WatchDatePicker value={time} onChange={setTime} onNow={() => setTime(localMinute(new Date().toISOString(), timezone))} max={localMinute(nowIso, timezone)} />
+              <WatchDatePicker value={time} onChange={setTime} onNow={() => { const n = new Date().toISOString(); setNowIso(n); setTime(localMinute(n, timezone)); }} max={localMinute(nowIso, timezone)} />
             ) : (
               <p className="settings-help">按每集各自的首播时间计算（按分钟规整），仅处理已存在的观看记录；缺少首播时间时不会猜测日期。</p>
             )}
