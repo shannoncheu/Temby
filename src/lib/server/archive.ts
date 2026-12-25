@@ -39,11 +39,11 @@ export function sqliteDateToMs(value: unknown): number | null {
 interface EtagInput {
   csrf: string; timezone: string; avatarPath: string | null; ownerUpdatedAt: Date;
   eventCount: number; maxImportedAt: number; maxWatchedAt: number;
-  mediaCount: number; maxMetadataAt: number;
+  mediaCount: number;
   dataVersion: number;
   sync: {
     status: string; mode: string | null; completedPage: number; completedCount: number; expectedCount: number | null;
-    lastSuccessfulAt: Date | null; lastReconciledAt: Date | null; errorCode: string | null; retryAt: Date | null; metadataCursor?: string | null;
+    lastSuccessfulAt: Date | null; lastReconciledAt: Date | null; errorCode: string | null; retryAt: Date | null;
   } | null;
   manualKind: 'movie' | 'episode' | null;
   dateEditStatus: string | null; dateEditCompleted: number; dateEditTotal: number;
@@ -71,7 +71,6 @@ interface RawMediaRow {
   rating: number | null;
   description: string | null;
   airedEpisodes: number | bigint | null;
-  metadataAt: unknown;
 }
 
 function buildEtag(input: EtagInput) {
@@ -79,12 +78,13 @@ function buildEtag(input: EtagInput) {
   const fp = JSON.stringify([
     input.csrf, input.timezone, input.avatarPath, input.ownerUpdatedAt.getTime(),
     input.eventCount, input.maxImportedAt, input.maxWatchedAt,
-    input.mediaCount, input.maxMetadataAt, input.dataVersion,
+    input.mediaCount, input.dataVersion,
     sync?.status ?? 'pending', sync?.mode ?? '', sync?.completedPage ?? 0, sync?.completedCount ?? 0, sync?.expectedCount ?? null,
-    // Omit lastCheckedAt so unchanged background/manual checks keep /api/archive returning 304;
-    // clients obtain check timestamps from the lightweight /api/sync endpoint.
+    // Omit internal bookkeeping fields (lastCheckedAt, Media.metadataAt, SyncState.metadataCursor)
+    // so unchanged polls/metadata checks keep /api/archive returning 304; all archive-visible changes
+    // to Media, Episode, WatchEvent, and TicketStub atomically increment dataVersion.
     sync?.lastSuccessfulAt?.getTime() ?? 0, sync?.lastReconciledAt?.getTime() ?? 0,
-    sync?.errorCode ?? '', sync?.retryAt?.getTime() ?? 0, sync?.metadataCursor ?? '',
+    sync?.errorCode ?? '', sync?.retryAt?.getTime() ?? 0,
     input.manualKind ?? '', input.dateEditStatus ?? '', input.dateEditCompleted, input.dateEditTotal, input.ticketCount, input.maxTicketUpdatedAt, input.editCount, input.maxEditUpdatedAt,
   ]);
   return `"${createHash('sha1').update(fp).digest('base64url')}"`;
@@ -96,8 +96,8 @@ async function computeEtag(tx: Prisma.TransactionClient, ownerId: string, csrf: 
     tx.$queryRaw<Array<{ cnt: bigint | number }>>`SELECT COUNT(*) AS cnt FROM WatchEvent WHERE ownerId = ${ownerId}`,
     tx.$queryRaw<Array<{ watchedAt: unknown }>>`SELECT watchedAt FROM WatchEvent WHERE ownerId = ${ownerId} ORDER BY watchedAt DESC LIMIT 1`,
     tx.$queryRaw<Array<{ importedAt: unknown }>>`SELECT importedAt FROM WatchEvent WHERE ownerId = ${ownerId} ORDER BY importedAt DESC LIMIT 1`,
-    tx.$queryRaw<Array<{ cnt: bigint | number; maxMetadataAt: unknown }>>`SELECT COUNT(*) AS cnt, MAX(m.metadataAt) AS maxMetadataAt FROM Media m WHERE m.id IN (SELECT DISTINCT mediaId FROM WatchEvent WHERE ownerId = ${ownerId} UNION SELECT mediaId FROM TicketStub WHERE ownerId = ${ownerId})`,
-    tx.syncState.findUnique({ where: { ownerId }, select: { ...SYNC_STATE_SELECT, metadataCursor: true, dataVersion: true } }),
+    tx.$queryRaw<Array<{ cnt: bigint | number }>>`SELECT COUNT(*) AS cnt FROM (SELECT DISTINCT mediaId FROM WatchEvent WHERE ownerId = ${ownerId} UNION SELECT mediaId FROM TicketStub WHERE ownerId = ${ownerId})`,
+    tx.syncState.findUnique({ where: { ownerId }, select: { ...SYNC_STATE_SELECT, dataVersion: true } }),
     tx.ticketStub.aggregate({ where: { ownerId }, _count: { _all: true }, _max: { updatedAt: true } }),
     tx.historyDateEdit.aggregate({ where: { ownerId }, _count: { _all: true }, _max: { updatedAt: true } }),
   ]);
@@ -111,7 +111,6 @@ async function computeEtag(tx: Prisma.TransactionClient, ownerId: string, csrf: 
     maxImportedAt: sqliteDateToMs(maxImportedRows[0]?.importedAt) ?? 0,
     maxWatchedAt: sqliteDateToMs(maxWatchedRows[0]?.watchedAt) ?? 0,
     mediaCount: Number(mediaAggRows[0]?.cnt ?? 0),
-    maxMetadataAt: sqliteDateToMs(mediaAggRows[0]?.maxMetadataAt) ?? 0,
     dataVersion: sync?.dataVersion ?? 0,
     sync, manualKind,
     dateEditStatus: editSummary.dateEditStatus, dateEditCompleted: editSummary.dateEditCompleted, dateEditTotal: editSummary.dateEditTotal,
@@ -144,7 +143,7 @@ export async function loadArchiveSnapshot(ownerId: string, csrf: string): Promis
       tx.$queryRaw<Array<{ watchedAt: unknown }>>`SELECT watchedAt FROM WatchEvent WHERE ownerId = ${ownerId} ORDER BY watchedAt DESC LIMIT 1`,
       tx.$queryRaw<Array<{ importedAt: unknown }>>`SELECT importedAt FROM WatchEvent WHERE ownerId = ${ownerId} ORDER BY importedAt DESC LIMIT 1`,
       tx.$queryRaw<RawMediaRow[]>`
-        SELECT m.id, m.chineseTitle, m.originalTitle, m.year, m.kind, m.posterPath, m.runtime, m.rating, m.description, m.airedEpisodes, m.metadataAt
+        SELECT m.id, m.chineseTitle, m.originalTitle, m.year, m.kind, m.posterPath, m.runtime, m.rating, m.description, m.airedEpisodes
         FROM Media m
         WHERE m.id IN (
           SELECT DISTINCT mediaId FROM WatchEvent WHERE ownerId = ${ownerId}
@@ -152,7 +151,7 @@ export async function loadArchiveSnapshot(ownerId: string, csrf: string): Promis
           SELECT mediaId FROM TicketStub WHERE ownerId = ${ownerId}
         )
       `,
-      tx.syncState.findUnique({ where: { ownerId }, select: { ...SYNC_STATE_SELECT, metadataCursor: true, dataVersion: true, leaseExpiresAt: true } }),
+      tx.syncState.findUnique({ where: { ownerId }, select: { ...SYNC_STATE_SELECT, dataVersion: true, leaseExpiresAt: true } }),
       tx.ticketStub.findMany({ where: { ownerId }, select: { mediaId: true, filePath: true, updatedAt: true } }),
       tx.historyDateEdit.aggregate({ where: { ownerId }, _count: { _all: true }, _max: { updatedAt: true } }),
       activeDateEditSummary(tx, ownerId),
@@ -183,12 +182,9 @@ export async function loadArchiveSnapshot(ownerId: string, csrf: string): Promis
       };
     }
 
-    let maxMetadataAt = 0;
     const works = new Array<ArchiveData['works'][number]>(media.length);
     for (let i = 0; i < media.length; i++) {
       const m = media[i];
-      const mt = sqliteDateToMs(m.metadataAt);
-      if (mt !== null && mt > maxMetadataAt) maxMetadataAt = mt;
       works[i] = {
         id: m.id,
         title: m.chineseTitle || m.originalTitle,
@@ -209,7 +205,7 @@ export async function loadArchiveSnapshot(ownerId: string, csrf: string): Promis
       eventCount: rawEvents.length,
       maxImportedAt: sqliteDateToMs(maxImportedRows[0]?.importedAt) ?? 0,
       maxWatchedAt: sqliteDateToMs(maxWatchedRows[0]?.watchedAt) ?? 0,
-      mediaCount: media.length, maxMetadataAt,
+      mediaCount: media.length,
       dataVersion: sync?.dataVersion ?? 0,
       sync, manualKind,
       dateEditStatus: editSummary.dateEditStatus, dateEditCompleted: editSummary.dateEditCompleted, dateEditTotal: editSummary.dateEditTotal,

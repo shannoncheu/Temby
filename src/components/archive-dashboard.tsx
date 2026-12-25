@@ -1,5 +1,5 @@
 'use client';
-import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowRight,
@@ -69,7 +69,9 @@ const pageCopy: Record<string, { title: string; subtitle: string }> = {
 };
 
 const monthNames = Array.from({ length: 12 }, (_, i) => `${i + 1}月`);
-const POSTER_BATCH = 48;
+const POSTER_INITIAL = 48;
+const POSTER_STEP = 72;
+const POSTER_PREFETCH_PX = 1200;
 
 function readableDate(key: string) {
   return `${Number(key.slice(0, 4))}年${Number(key.slice(5, 7))}月${Number(key.slice(8, 10))}日`;
@@ -203,8 +205,6 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
   const lookup = useMemo(() => new Map(works.map(w => [w.id, w])), [works]);
 
   const [clock, setClock] = useState(() => computeClock(initialData.owner.timezone));
-  const [posterLimit, setPosterLimit] = useState(POSTER_BATCH);
-  const posterSentinelRef = useRef<HTMLDivElement>(null);
   const todayKey = clock.tz === timeZone ? clock.todayKey : dateKey(new Date().toISOString(), timeZone);
   const greeting = clock.tz === timeZone ? clock.greeting : greetingFor(timeZone);
   const currentYear = Number(todayKey.slice(0, 4));
@@ -892,30 +892,7 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
       sort,
     });
   }, [recent, isHome, isLibrary, section, deferredQuery, lookup, sort, watchIndex]);
-
-  useEffect(() => {
-    setPosterLimit(POSTER_BATCH);
-  }, [section, sort, deferredQuery]);
-
-  useEffect(() => {
-    if (isHome || (!isLibrary && section !== '搜索') || posterLimit >= posterEvents.length) return;
-    const el = posterSentinelRef.current;
-    if (!el) return;
-    if (typeof IntersectionObserver === 'undefined') {
-      setPosterLimit(posterEvents.length);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      entries => {
-        if (entries.some(e => e.isIntersecting)) {
-          setPosterLimit(prev => Math.min(posterEvents.length, prev + POSTER_BATCH));
-        }
-      },
-      { rootMargin: '600px 0px' }
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [isHome, isLibrary, section, posterLimit, posterEvents.length]);
+  const posterResetKey = `${section}|${sort}|${deferredQuery}`;
 
   const isRequery = isRequerySyncState(manualSyncPhase, isSyncStalled);
   const syncBusy = syncActive || requerying;
@@ -1387,63 +1364,19 @@ export function ArchiveDashboard({ initialData }: { initialData: ArchiveData }) 
                   </button>
                 )}
               </div>
-              <div className={`poster-wall ${isLibrary || section === '搜索' ? 'library-wall' : ''}`}>
-                {(isHome ? posterEvents.slice(0, 10) : posterEvents.slice(0, posterLimit)).map((e, idx) => {
-                  const w = lookup.get(e.workId);
-                  if (!w) return null;
-                  const entry = watchIndex.get(w.id);
-                  const prog = isLibrary && w.kind === 'episode' ? computeShowProgress(w, entry) : null;
-                  return (
-                    <button className="poster-card" key={e.id} onClick={() => setSelectedWork(w)}>
-                      <div className="poster-image">
-                        <img
-                          decoding="async"
-                          src={w.poster}
-                          alt={`${w.title}海报`}
-                          width={240}
-                          height={360}
-                          loading={isHome && idx < 6 ? 'eager' : 'lazy'}
-                          fetchPriority={isHome && idx < 4 ? 'high' : undefined}
-                        />
-                        <span className="poster-rating">{w.rating === null ? '暂无评分' : `★ ${w.rating.toFixed(1)}`}</span>
-                        <span className="poster-hover">
-                          <Search size={20} />
-                          查看档案
-                        </span>
-                        <span className="poster-type">
-                          {w.kind === 'movie' ? (w.ticketStub ? '电影 · 有票根' : '电影') : `S${e.season ?? 1} · E${e.episode ?? 1}`}
-                        </span>
-                      </div>
-                      <strong>{w.title}</strong>
-                      <small>{shortDate(e.watchedAt, timeZone)}</small>
-                      {isLibrary && (
-                        <>
-                          <span className="library-meta">
-                            {w.year ?? '年份未知'} · {entry?.count ?? 0} 次观看
-                            {prog && ` · 已看 ${prog.watched}${prog.total ? ` / ${prog.total}` : ''} 集`}
-                          </span>
-                          {prog && (
-                            <span className="mini-progress" aria-hidden="true">
-                              <i style={{ width: `${prog.percent}%` }} />
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </button>
-                  );
-                })}
-                {!works.length && <div className="empty-state">暂无已同步作品，请先刷新历史。</div>}
-                {query && !posterEvents.length && (
-                  <div className="empty-state">
-                    <Search />
-                    <h3>没有找到相关作品</h3>
-                    <p>试试中文或英文作品名称。</p>
-                  </div>
-                )}
-              </div>
-              {!isHome && posterLimit < posterEvents.length && (
-                <div ref={posterSentinelRef} className="poster-wall-sentinel" aria-hidden="true" style={{ height: 1, width: '100%' }} />
-              )}
+              <PosterWall
+                isHome={isHome}
+                isLibrary={isLibrary}
+                section={section}
+                posterEvents={posterEvents}
+                lookup={lookup}
+                watchIndex={watchIndex}
+                timeZone={timeZone}
+                worksCount={works.length}
+                hasQuery={Boolean(query)}
+                resetKey={posterResetKey}
+                onSelectWork={setSelectedWork}
+              />
             </section>
           )}
 
@@ -2242,3 +2175,195 @@ function HeatmapInsights({
     </dl>
   );
 }
+
+type WatchIndexMap = ReturnType<typeof indexWatches>;
+type WatchIndexEntry = WatchIndexMap extends Map<string, infer V> ? V : never;
+
+const PosterCard = memo(function PosterCard({
+  event,
+  work,
+  watchEntry,
+  isLibrary,
+  eagerImage,
+  highPriorityImage,
+  timeZone,
+  onSelect,
+}: {
+  event: WatchEvent;
+  work: Work;
+  watchEntry: WatchIndexEntry | undefined;
+  isLibrary: boolean;
+  eagerImage: boolean;
+  highPriorityImage: boolean;
+  timeZone: string;
+  onSelect: (work: Work) => void;
+}) {
+  const prog = isLibrary && work.kind === 'episode' ? computeShowProgress(work, watchEntry) : null;
+  return (
+    <button className="poster-card" onClick={() => onSelect(work)}>
+      <div className="poster-image">
+        <img
+          decoding="async"
+          src={work.poster}
+          alt={`${work.title}海报`}
+          width={240}
+          height={360}
+          loading={eagerImage ? 'eager' : 'lazy'}
+          fetchPriority={highPriorityImage ? 'high' : undefined}
+        />
+        <span className="poster-rating">{work.rating === null ? '暂无评分' : `★ ${work.rating.toFixed(1)}`}</span>
+        <span className="poster-hover">
+          <Search size={20} />
+          查看档案
+        </span>
+        <span className="poster-type">
+          {work.kind === 'movie' ? (work.ticketStub ? '电影 · 有票根' : '电影') : `S${event.season ?? 1} · E${event.episode ?? 1}`}
+        </span>
+      </div>
+      <strong>{work.title}</strong>
+      <small>{shortDate(event.watchedAt, timeZone)}</small>
+      {isLibrary && (
+        <>
+          <span className="library-meta">
+            {work.year ?? '年份未知'} · {watchEntry?.count ?? 0} 次观看
+            {prog && ` · 已看 ${prog.watched}${prog.total ? ` / ${prog.total}` : ''} 集`}
+          </span>
+          {prog && (
+            <span className="mini-progress" aria-hidden="true">
+              <i style={{ width: `${prog.percent}%` }} />
+            </span>
+          )}
+        </>
+      )}
+    </button>
+  );
+});
+
+const PosterWall = memo(function PosterWall({
+  isHome,
+  isLibrary,
+  section,
+  posterEvents,
+  lookup,
+  watchIndex,
+  timeZone,
+  worksCount,
+  hasQuery,
+  resetKey,
+  onSelectWork,
+}: {
+  isHome: boolean;
+  isLibrary: boolean;
+  section: string;
+  posterEvents: WatchEvent[];
+  lookup: Map<string, Work>;
+  watchIndex: WatchIndexMap;
+  timeZone: string;
+  worksCount: number;
+  hasQuery: boolean;
+  resetKey: string;
+  onSelectWork: (work: Work) => void;
+}) {
+  const [posterLimit, setPosterLimit] = useState(POSTER_INITIAL);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const rafRef = useRef<number | null>(null);
+  const totalRef = useRef(posterEvents.length);
+  totalRef.current = posterEvents.length;
+
+  useEffect(() => {
+    setPosterLimit(POSTER_INITIAL);
+  }, [resetKey]);
+
+  const scheduleMore = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      startTransition(() => {
+        setPosterLimit(prev => (prev >= totalRef.current ? prev : Math.min(totalRef.current, prev + POSTER_STEP)));
+      });
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, []);
+
+  const showSentinel = !isHome && (isLibrary || section === '搜索') && posterLimit < posterEvents.length;
+
+  useEffect(() => {
+    if (!showSentinel) return;
+    const el = sentinelRef.current;
+    if (!el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setPosterLimit(totalRef.current);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(e => e.isIntersecting)) {
+          startTransition(() => {
+            setPosterLimit(prev => (prev >= totalRef.current ? prev : Math.min(totalRef.current, prev + POSTER_STEP)));
+          });
+        }
+      },
+      { rootMargin: `${POSTER_PREFETCH_PX}px 0px` }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [showSentinel]);
+
+  // Catch up one rAF-paced chunk at a time if a fast scroll jump keeps the sentinel within the prefetch window.
+  useEffect(() => {
+    if (!showSentinel) return;
+    const el = sentinelRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    if (el.getBoundingClientRect().top <= window.innerHeight + POSTER_PREFETCH_PX) {
+      scheduleMore();
+    }
+  }, [showSentinel, posterLimit, posterEvents.length, scheduleMore]);
+
+  const displayedEvents = useMemo(
+    () => (isHome ? posterEvents.slice(0, 10) : posterEvents.slice(0, posterLimit)),
+    [isHome, posterEvents, posterLimit]
+  );
+
+  return (
+    <>
+      <div className={`poster-wall ${isLibrary || section === '搜索' ? 'library-wall' : ''}`}>
+        {displayedEvents.map((e, idx) => {
+          const w = lookup.get(e.workId);
+          if (!w) return null;
+          return (
+            <PosterCard
+              key={e.id}
+              event={e}
+              work={w}
+              watchEntry={watchIndex.get(w.id)}
+              isLibrary={isLibrary}
+              eagerImage={isHome && idx < 6}
+              highPriorityImage={isHome && idx < 4}
+              timeZone={timeZone}
+              onSelect={onSelectWork}
+            />
+          );
+        })}
+        {!worksCount && <div className="empty-state">暂无已同步作品，请先刷新历史。</div>}
+        {hasQuery && !posterEvents.length && (
+          <div className="empty-state">
+            <Search />
+            <h3>没有找到相关作品</h3>
+            <p>试试中文或英文作品名称。</p>
+          </div>
+        )}
+      </div>
+      {showSentinel && (
+        <div ref={sentinelRef} className="poster-wall-sentinel" aria-hidden="true" style={{ height: 1, width: '100%' }} />
+      )}
+    </>
+  );
+});

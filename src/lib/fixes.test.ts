@@ -540,7 +540,91 @@ test('docker-entrypoint migrations unify fresh, partial, legacy, half-applied, r
   }
   assert.throws(() => runStartupMigrations(`file:${halfDb}`, migrationsDir), /Unfinished Prisma migration/);
 
-  for (const dir of [freshDir, cliDir, partial13Dir, partial14Dir, halfDir]) {
+  const applyMigrations1to7 = (targetDb: string) => {
+    const sqlite = new DatabaseSync(targetDb);
+    for (const dir of readdirSync(migrationsDir).sort()) {
+      if (dir === 'migration_lock.toml' || dir >= '202612250001') continue;
+      sqlite.exec(readFileSync(join(migrationsDir, dir, 'migration.sql'), 'utf8'));
+    }
+    sqlite.exec(`
+      INSERT INTO "Owner" ("id","traktUserId","username","timezone","createdAt","updatedAt") VALUES ('o1','u1','alice','Asia/Shanghai',1,1);
+      INSERT INTO "SyncState" ("ownerId","status","completedPage","completedCount") VALUES ('o1','complete',0,0);
+    `);
+    sqlite.close();
+  };
+
+  // G) Incompatible existing dataVersion TEXT (NULL rows) must abort atomically without dropping/rebuilding
+  const badTypeDir = mkdtempSync(join(tmpdir(), 'temby-mig-badtype-'));
+  const badTypeDb = join(badTypeDir, 'cinema.db');
+  applyMigrations1to7(badTypeDb);
+  {
+    const sqlite = new DatabaseSync(badTypeDb);
+    sqlite.exec(`ALTER TABLE "SyncState" ADD COLUMN "dataVersion" TEXT;`);
+    sqlite.close();
+  }
+  assert.throws(() => runStartupMigrations(`file:${badTypeDb}`, migrationsDir), /Incompatible existing column "SyncState"\."dataVersion"/);
+  {
+    const check = new DatabaseSync(badTypeDb);
+    const migRow = check.prepare('SELECT 1 AS ok FROM "_prisma_migrations" WHERE "migration_name" = ?').get('202612250001_episode_index_and_perf');
+    assert.equal(migRow, undefined);
+    const col = check.prepare('PRAGMA table_info("SyncState")').all().find(r => r.name === 'dataVersion');
+    assert.equal(col?.type, 'TEXT');
+    assert.equal(Number(col?.notnull), 0);
+    const stateRow = check.prepare('SELECT "ownerId", "dataVersion" FROM "SyncState" WHERE "ownerId" = ?').get('o1');
+    assert.equal(stateRow?.ownerId, 'o1');
+    assert.equal(stateRow?.dataVersion, null);
+    const epIdx = check.prepare('PRAGMA index_list("Episode")').all().map(r => String(r.name));
+    assert.ok(epIdx.includes('Episode_showId_season_number_key'), 'rolled-back migration must keep original Episode unique index');
+    const mediaIdx = check.prepare('PRAGMA index_list("Media")').all().map(r => String(r.name));
+    assert.equal(mediaIdx.includes('Media_metadataAt_idx'), false, 'rolled-back migration must not leave Media_metadataAt_idx');
+    check.close();
+  }
+
+  // H) Incompatible nullable consecutiveFailures INTEGER (no DEFAULT 0) must abort atomically
+  const badNullDir = mkdtempSync(join(tmpdir(), 'temby-mig-badnull-'));
+  const badNullDb = join(badNullDir, 'cinema.db');
+  applyMigrations1to7(badNullDb);
+  {
+    const sqlite = new DatabaseSync(badNullDb);
+    sqlite.exec(`ALTER TABLE "SyncState" ADD COLUMN "consecutiveFailures" INTEGER;`);
+    sqlite.close();
+  }
+  assert.throws(() => runStartupMigrations(`file:${badNullDb}`, migrationsDir), /Incompatible existing column "SyncState"\."consecutiveFailures"/);
+  {
+    const check = new DatabaseSync(badNullDb);
+    assert.equal(check.prepare('SELECT 1 AS ok FROM "_prisma_migrations" WHERE "migration_name" = ?').get('202612250001_episode_index_and_perf'), undefined);
+    const col = check.prepare('PRAGMA table_info("SyncState")').all().find(r => r.name === 'consecutiveFailures');
+    assert.equal(col?.type, 'INTEGER');
+    assert.equal(Number(col?.notnull), 0);
+    check.close();
+  }
+
+  // I) Incompatible dataVersion INTEGER NOT NULL DEFAULT 1 (wrong default) must abort atomically
+  const badDefDir = mkdtempSync(join(tmpdir(), 'temby-mig-baddef-'));
+  const badDefDb = join(badDefDir, 'cinema.db');
+  applyMigrations1to7(badDefDb);
+  {
+    const sqlite = new DatabaseSync(badDefDb);
+    sqlite.exec(`ALTER TABLE "SyncState" ADD COLUMN "dataVersion" INTEGER NOT NULL DEFAULT 1;`);
+    sqlite.close();
+  }
+  assert.throws(() => runStartupMigrations(`file:${badDefDb}`, migrationsDir), /Incompatible existing column "SyncState"\."dataVersion"/);
+
+  // J) Falsely stamped migration history with dataVersion TEXT must still fail loudly on startup
+  const stampedBadDir = mkdtempSync(join(tmpdir(), 'temby-mig-stampedbad-'));
+  const stampedBadDb = join(stampedBadDir, 'cinema.db');
+  applyMigrations1to7(stampedBadDb);
+  {
+    const sqlite = new DatabaseSync(stampedBadDb);
+    sqlite.exec(`ALTER TABLE "SyncState" ADD COLUMN "consecutiveFailures" INTEGER NOT NULL DEFAULT 0;`);
+    sqlite.exec(`ALTER TABLE "SyncState" ADD COLUMN "dataVersion" TEXT;`);
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS "_prisma_migrations" ("id" TEXT PRIMARY KEY NOT NULL, "checksum" TEXT NOT NULL, "finished_at" DATETIME, "migration_name" TEXT NOT NULL, "logs" TEXT, "rolled_back_at" DATETIME, "started_at" DATETIME NOT NULL DEFAULT current_timestamp, "applied_steps_count" INTEGER UNSIGNED NOT NULL DEFAULT 0);`);
+    sqlite.exec(`INSERT INTO "_prisma_migrations" ("id","checksum","finished_at","migration_name","started_at","applied_steps_count") VALUES ('fake-8','00',1,'202612250001_episode_index_and_perf',1,1);`);
+    sqlite.close();
+  }
+  assert.throws(() => runStartupMigrations(`file:${stampedBadDb}`, migrationsDir), /Incompatible existing column "SyncState"\."dataVersion"/);
+
+  for (const dir of [freshDir, cliDir, partial13Dir, partial14Dir, halfDir, badTypeDir, badNullDir, badDefDir, stampedBadDir]) {
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -933,23 +1017,74 @@ test('dataVersion & ETag stay consistent across catalog poster update, episode r
   await catalogItem('movie', { ids: { trakt: 901 }, title: 'Poster Film 901', year: 2024, images: { poster: [posterUrlRaw] } });
   assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dv1);
 
-  // 2) hydrateMetadata: unchanged stale Media refresh does NOT increment dataVersion; episode runtime update DOES atomically.
+  // 2) hydrateMetadata: unchanged stale Media refresh (metadataAt updates only) keeps ETag identical & returns 304;
+  //    Media 404 backoff (metadataAt updates only) and metadataCursor advance (no-runtime / 404 episode) also keep 304.
   globalThis.fetch = async (input) => {
     const u = new URL(String(input));
     if (u.pathname === '/movies/901') {
       return Response.json({ title: 'Poster Film 901', year: 2024, runtime: 100, rating: 7.5, votes: 100, overview: '已有简介', ids: { tmdb: null }, images: { poster: [posterUrlRaw] } });
     }
     if (u.pathname === '/shows/902/seasons/1/episodes/1') {
-      return Response.json({ season: 1, number: 1, title: 'Ep 1', runtime: 53 });
+      return Response.json({ season: 1, number: 1, title: 'Ep 1', runtime: null });
+    }
+    return Response.json({});
+  };
+  const m901MetaBefore = (await db.media.findUniqueOrThrow({ where: { id: 'movie:901' } })).metadataAt?.getTime() ?? 0;
+  await hydrateMetadata(ownerId, 1);
+  const m901MetaAfter = (await db.media.findUniqueOrThrow({ where: { id: 'movie:901' } })).metadataAt?.getTime() ?? 0;
+  assert.ok(m901MetaAfter > m901MetaBefore, 'stale unchanged movie refresh should advance metadataAt');
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).metadataCursor, '9021', 'episode lookup should advance metadataCursor');
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dv1, 'bookkeeping-only refresh must not bump dataVersion');
+  assert.equal(await archiveEtag(ownerId, session.csrf), etag1, 'metadataAt and metadataCursor advances must not bust archive ETag');
+  const res304Meta = await archiveRoute.GET(new Request('https://fixes.test/api/archive', {
+    headers: { cookie: `cinema_session=${session.token}`, 'if-none-match': etag1 },
+  }));
+  assert.equal(res304Meta.status, 304);
+
+  // Media 404 backoff (updates metadataAt only) must also keep 304.
+  await db.media.update({ where: { id: 'movie:901' }, data: { metadataAt: new Date('2020-01-01T00:00:00Z') } });
+  const m901MetaBefore404 = (await db.media.findUniqueOrThrow({ where: { id: 'movie:901' } })).metadataAt?.getTime() ?? 0;
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/movies/901') return new Response(null, { status: 404 });
+    return Response.json({});
+  };
+  await hydrateMetadata(ownerId, 1);
+  const m901MetaAfter404 = (await db.media.findUniqueOrThrow({ where: { id: 'movie:901' } })).metadataAt?.getTime() ?? 0;
+  assert.ok(m901MetaAfter404 > m901MetaBefore404, '404 backoff should advance metadataAt');
+  assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dv1);
+  assert.equal(await archiveEtag(ownerId, session.csrf), etag1);
+  const res304Backoff = await archiveRoute.GET(new Request('https://fixes.test/api/archive', {
+    headers: { cookie: `cinema_session=${session.token}`, 'if-none-match': etag1 },
+  }));
+  assert.equal(res304Backoff.status, 304);
+
+  // Now test real episode runtime update (using a fresh episode ID so episodeBackoff from null runtime does not skip it).
+  await db.episode.create({ data: { id: '9022', showId: 'show:902', season: 1, number: 2, title: 'Ep 2', runtime: null } });
+  await db.watchEvent.create({ data: { id: '9903', ownerId, mediaId: 'show:902', episodeId: '9022', watchedAt: tEarly, action: 'watch', importedAt: tLate } });
+  const etagBeforeEp = await archiveEtag(ownerId, session.csrf);
+  const dvBeforeEp = (await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion;
+  globalThis.fetch = async (input) => {
+    const u = new URL(String(input));
+    if (u.pathname === '/shows/902/seasons/1/episodes/2') {
+      return Response.json({ season: 1, number: 2, title: 'Ep 2', runtime: 53 });
     }
     return Response.json({});
   };
   await hydrateMetadata(ownerId, 1);
   const dv2 = (await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion;
-  assert.equal(dv2, dv1 + 1, 'only episode runtime change should bump dataVersion, not unchanged media refresh');
-  assert.equal((await db.episode.findUniqueOrThrow({ where: { id: '9021' } })).runtime, 53);
+  assert.equal(dv2, dvBeforeEp + 1, 'real episode runtime change must bump dataVersion');
+  assert.equal((await db.episode.findUniqueOrThrow({ where: { id: '9022' } })).runtime, 53);
   const etag2 = await archiveEtag(ownerId, session.csrf);
-  assert.notEqual(etag2, etag1);
+  assert.notEqual(etag2, etagBeforeEp);
+  const { loadArchiveSnapshot } = await import('./server/archive');
+  assert.equal((await loadArchiveSnapshot(ownerId, session.csrf)).etag, etag2);
+  const resEp200 = await archiveRoute.GET(new Request('https://fixes.test/api/archive', {
+    headers: { cookie: `cinema_session=${session.token}`, 'if-none-match': etagBeforeEp },
+  }));
+  assert.equal(resEp200.status, 200);
+  const bodyEp200 = (await resEp200.json()) as { events: { id: string; runtime?: number | null }[] };
+  assert.equal(bodyEp200.events.find(e => e.id === '9903')?.runtime, 53);
 
   // 3) In-place watchedAt edit to an earlier date (keeping eventCount, maxWatchedAt, maxImportedAt unchanged) busts ETag via syncOwner & importShowHistory.
   const tEarlier1 = '2024-12-01T08:00:00.000Z';
@@ -960,13 +1095,14 @@ test('dataVersion & ETag stay consistent across catalog poster update, episode r
     if (u.pathname === '/sync/last_activities') return Response.json({ all: 'dv-edit-1' });
     if (u.pathname === '/sync/history') {
       return Response.json([
-        { id: '9902', watched_at: tLate.toISOString(), action: 'watch', type: 'episode', show: show902, episode: { ids: { trakt: 9021 }, season: 1, number: 1, runtime: 53 } },
+        { id: '9902', watched_at: tLate.toISOString(), action: 'watch', type: 'episode', show: show902, episode: { ids: { trakt: 9021 }, season: 1, number: 1, runtime: null } },
         { id: '9901', watched_at: tEarlier1, action: 'watch', type: 'movie', movie: movie901 },
-      ], { headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '1', 'X-Pagination-Item-Count': '2' } });
+        { id: '9903', watched_at: tEarly.toISOString(), action: 'watch', type: 'episode', show: show902, episode: { ids: { trakt: 9022 }, season: 1, number: 2, runtime: 53 } },
+      ], { headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '1', 'X-Pagination-Item-Count': '3' } });
     }
     throw new Error('Unexpected fetch: ' + u.href);
   };
-  assert.deepEqual(await syncOwner(ownerId, true), { complete: true, total: 2 });
+  assert.deepEqual(await syncOwner(ownerId, true), { complete: true, total: 3 });
   assert.equal((await db.syncState.findUniqueOrThrow({ where: { ownerId } })).dataVersion, dv2 + 1);
   const etag3 = await archiveEtag(ownerId, session.csrf);
   assert.notEqual(etag3, etag2);
@@ -984,8 +1120,11 @@ test('dataVersion & ETag stay consistent across catalog poster update, episode r
   globalThis.fetch = async (input) => {
     const u = new URL(String(input));
     if (u.pathname === '/sync/history/shows/902') {
-      return Response.json([{ id: '9902', watched_at: showWatchedAt, action: showAction, type: 'episode', show: show902, episode: { ids: { trakt: 9021 }, season: 1, number: 1, runtime: 53 } }], {
-        headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '1', 'X-Pagination-Item-Count': '1' },
+      return Response.json([
+        { id: '9902', watched_at: showWatchedAt, action: showAction, type: 'episode', show: show902, episode: { ids: { trakt: 9021 }, season: 1, number: 1, runtime: null } },
+        { id: '9903', watched_at: tEarly.toISOString(), action: 'watch', type: 'episode', show: show902, episode: { ids: { trakt: 9022 }, season: 1, number: 2, runtime: 53 } },
+      ], {
+        headers: { 'X-Pagination-Page': '1', 'X-Pagination-Page-Count': '1', 'X-Pagination-Item-Count': '2' },
       });
     }
     throw new Error('Unexpected fetch: ' + u.href);

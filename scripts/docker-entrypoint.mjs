@@ -50,6 +50,43 @@ function hasIndexes(indexes, required) {
   return required.every(idx => indexes.has(idx));
 }
 
+const SYNC_COUNTER_COLUMNS = new Set(['consecutiveFailures', 'dataVersion']);
+
+function normalizeSqliteDefault(val) {
+  if (val === null || val === undefined) return null;
+  return String(val).trim().replace(/^\((.*)\)$/, '$1').trim();
+}
+
+function isCompatibleSyncCounterColumn(col) {
+  if (!col) return false;
+  const type = String(col.type ?? '').trim().toUpperCase();
+  const notNull = Number(col.notnull) === 1;
+  const def = normalizeSqliteDefault(col.dflt_value);
+  return type === 'INTEGER' && notNull && def === '0';
+}
+
+function assertCompatibleSyncCounterColumn(table, column, col) {
+  if (isCompatibleSyncCounterColumn(col)) return;
+  const actualType = col ? (String(col.type ?? '').trim() || '<empty>') : '<missing>';
+  const actualNull = col ? (Number(col.notnull) === 1 ? 'NOT NULL' : 'NULLABLE') : '<missing>';
+  const actualDefault = col ? (col.dflt_value == null ? 'NULL' : String(col.dflt_value)) : '<missing>';
+  throw new Error(
+    `Incompatible existing column "${table}"."${column}": found ${actualType} ${actualNull} DEFAULT ${actualDefault}, expected INTEGER NOT NULL DEFAULT 0. Refusing to drop the column or rebuild the table automatically.`,
+  );
+}
+
+function assertNoNullSyncCounterRows(sqlite) {
+  const row = sqlite
+    .prepare('SELECT COUNT(*) AS n FROM "SyncState" WHERE "consecutiveFailures" IS NULL OR "dataVersion" IS NULL')
+    .get();
+  const count = Number(row?.n ?? 0);
+  if (count > 0) {
+    throw new Error(
+      `Incompatible data in "SyncState": found ${count} row(s) with NULL consecutiveFailures or dataVersion. Refusing to modify production rows automatically.`,
+    );
+  }
+}
+
 /**
  * Verifies against actual SQLite schema metadata (tables, columns, nullability, indexes)
  * whether a given migration's effect is already present in the database.
@@ -165,8 +202,8 @@ function isMigrationSatisfied(sqlite, name) {
         !watchIdx.has('WatchEvent_ownerId_watchedAt_idx') &&
         watchIdx.has('WatchEvent_ownerId_importedAt_idx') &&
         mediaIdx.has('Media_metadataAt_idx') &&
-        syncCols.has('consecutiveFailures') &&
-        syncCols.has('dataVersion')
+        isCompatibleSyncCounterColumn(syncCols.get('consecutiveFailures')) &&
+        isCompatibleSyncCounterColumn(syncCols.get('dataVersion'))
       );
     }
     default:
@@ -195,7 +232,12 @@ function executeMigrationStatements(sqlite, sql) {
     if (addCol) {
       const [, table, column] = addCol;
       const cols = tableInfoMap(sqlite, table);
-      if (cols.has(column)) continue;
+      if (cols.has(column)) {
+        if (table === 'SyncState' && SYNC_COUNTER_COLUMNS.has(column)) {
+          assertCompatibleSyncCounterColumn(table, column, cols.get(column));
+        }
+        continue;
+      }
     }
     sqlite.exec(`${stmt};`);
   }
@@ -293,6 +335,12 @@ export function runStartupMigrations(databaseUrl = process.env.DATABASE_URL, mig
           sqlite.exec('PRAGMA foreign_keys=ON;');
         }
       }
+    }
+    if (migrationNames.includes('202612250001_episode_index_and_perf') && listTables(sqlite).has('SyncState')) {
+      const syncCols = tableInfoMap(sqlite, 'SyncState');
+      assertCompatibleSyncCounterColumn('SyncState', 'consecutiveFailures', syncCols.get('consecutiveFailures'));
+      assertCompatibleSyncCounterColumn('SyncState', 'dataVersion', syncCols.get('dataVersion'));
+      assertNoNullSyncCounterRows(sqlite);
     }
     return { skipped: false, applied, baselined };
   } finally {
