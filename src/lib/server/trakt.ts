@@ -58,7 +58,14 @@ export async function readTrakt(path: string, token: string, query: Record<strin
    await wait(retry*1000);continue;
   }
   if(!response.ok)throw new TraktError(response.status,0,response.status===403&&(response.headers.get('content-type')||'').includes('text/html'));
-  return {data:parseTrakt(await response.text()),headers:response.headers};
+  try{
+   const text=await response.text();
+   return {data:parseTrakt(text),headers:response.headers};
+  }catch{
+   if(deadline?.aborted)throw new Error('SEASON_DEADLINE');
+   if(attempt===3)throw new Error('TRAKT_NETWORK_FAILED');
+   await wait(500*2**attempt);continue;
+  }
  }
  throw new Error('TRAKT_NETWORK_FAILED');
 }
@@ -87,18 +94,28 @@ export async function saveTokens(
  await db.owner.update({where:{id:ownerId},data});
  return true;
 }
-export async function accessToken(ownerId:string, force=false) {
+export async function accessToken(ownerId:string, force=false, deadline?: AbortSignal) {
+ let initialAccessToken:string|null=null;
+ let waitedForLock=false;
  for(let attempt=0;attempt<30;attempt++) {
+  if(deadline?.aborted)throw new Error('SEASON_DEADLINE');
   const owner=await db.owner.findUniqueOrThrow({where:{id:ownerId}});
   if(!owner.encryptedAccessToken||!owner.encryptedRefreshToken)throw new Error('REAUTHORIZE_REQUIRED');
+  if(initialAccessToken===null)initialAccessToken=owner.encryptedAccessToken;
+  else if(waitedForLock&&owner.encryptedAccessToken!==initialAccessToken){force=false;waitedForLock=false;}
   if(!force&&owner.tokenExpiresAt && owner.tokenExpiresAt.getTime()>Date.now()+120000)return decrypt(owner.encryptedAccessToken);
   const leaseUntil=new Date(Date.now()+60000+Math.floor(Math.random()*1000));
   const lock=await db.owner.updateMany({where:{id:ownerId,OR:[{refreshLeaseUntil:null},{refreshLeaseUntil:{lt:new Date()}}]},data:{refreshLeaseUntil:leaseUntil}});
-  if(!lock.count){await sleep(1000);force=false;continue;}
+  if(!lock.count){
+   waitedForLock=true;
+   await delay(1000,undefined,deadline?{signal:deadline}:undefined).catch(()=>{throw new Error('SEASON_DEADLINE');});
+   continue;
+  }
   try {
    // Re-read after acquiring the persistent lease: refresh tokens are single-use.
    const current=await db.owner.findUniqueOrThrow({where:{id:ownerId}});
    if(!current.encryptedAccessToken||!current.encryptedRefreshToken)throw new Error('REAUTHORIZE_REQUIRED');
+   if(waitedForLock&&current.encryptedAccessToken!==initialAccessToken){force=false;waitedForLock=false;}
    if(!force&&current.tokenExpiresAt&&current.tokenExpiresAt.getTime()>Date.now()+120000)return decrypt(current.encryptedAccessToken);
    const expected={encryptedAccessToken:current.encryptedAccessToken,encryptedRefreshToken:current.encryptedRefreshToken};
    let tokens:Awaited<ReturnType<typeof oauthPost>>;
@@ -130,5 +147,5 @@ export async function accessToken(ownerId:string, force=false) {
  throw new Error('TOKEN_REFRESH_BUSY');
 }
 export async function ownerRead(ownerId:string,path:string,query:Record<string,string>={},deadline?:AbortSignal){
- try{return await readTrakt(path,await accessToken(ownerId),query,fetch,deadline);}catch(error){if(error instanceof TraktError&&error.status===401)return readTrakt(path,await accessToken(ownerId,true),query,fetch,deadline);throw error;}
+ try{return await readTrakt(path,await accessToken(ownerId,false,deadline),query,fetch,deadline);}catch(error){if(error instanceof TraktError&&error.status===401)return readTrakt(path,await accessToken(ownerId,true,deadline),query,fetch,deadline);throw error;}
 }

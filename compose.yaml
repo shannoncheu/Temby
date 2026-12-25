@@ -2,7 +2,7 @@ name: watchlog
 services:
   watchlog-cinema:
     container_name: watchlog-cinema
-    image: watchlog-cinema:20261121-audit-all-fixes
+    image: watchlog-cinema:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -18,9 +18,6 @@ services:
     environment:
       DATABASE_URL: "file:/app/data/cinema.db?connection_limit=1&socket_timeout=15&pool_timeout=20"
       DATA_DIR: "/app/data"
-      APP_URL: "https://temby.example.com"
-      DISABLE_BACKGROUND_WORKER: "false"
-      SOURCE_ARCHIVE_MODE: "false"
     volumes:
       - ./data:/app/data
     networks:

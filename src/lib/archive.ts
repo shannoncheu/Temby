@@ -11,25 +11,49 @@ export function dateKey(iso: string | null, timeZone = DEFAULT_TIMEZONE) {
     if (dateFormatters.size >= 16) dateFormatters.delete(dateFormatters.keys().next().value!);
     dateFormatters.set(timeZone, formatter);
   }
-  const parts = formatter.formatToParts(new Date(iso));
-  const value = (key: string) => parts.find(p => p.type === key)!.value;
-  return `${value('year')}-${value('month')}-${value('day')}`;
+  const d = new Date(iso);
+  const formatted = formatter.format(d);
+  if (formatted.length === 10 && formatted[2] === '/' && formatted[5] === '/') {
+    return `${formatted.slice(6, 10)}-${formatted.slice(0, 2)}-${formatted.slice(3, 5)}`;
+  }
+  const parts = formatter.formatToParts(d);
+  let year = '', month = '', day = '';
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.type === 'year') year = p.value;
+    else if (p.type === 'month') month = p.value;
+    else if (p.type === 'day') day = p.value;
+  }
+  return `${year}-${month}-${day}`;
 }
 export function summarize(events: WatchEvent[], works: Work[], timeZone = DEFAULT_TIMEZONE, dayKeys?: Map<string, string>) {
   const lookup = new Map(works.map(w => [w.id, w]));
   const days = new Map<string, { movies: number; episodes: number; minutes: number; missingRuntime: number; events: WatchEvent[] }>();
   const movieIds = new Set<string>(), showIds = new Set<string>(), episodeIds = new Set<string>();
   let minutes = 0, movieEvents = 0, episodeEvents = 0, missingRuntime = 0, unknownDate = 0;
-  for (const event of events) {
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
     const work = lookup.get(event.workId);
     if (!work) continue;
     const day = dayKeys?.get(event.id) ?? dateKey(event.watchedAt, timeZone);
-    const item = days.get(day) ?? { movies: 0, episodes: 0, minutes: 0, missingRuntime: 0, events: [] };
+    const runtime = event.runtime ?? work.runtime;
+    const hasRuntime = runtime !== null && runtime !== undefined;
+    if (day === 'unknown') {
+      if (work.kind === 'movie') { movieEvents++; movieIds.add(work.id); }
+      else { episodeEvents++; showIds.add(work.id); episodeIds.add(`${work.id}:${event.season}:${event.episode}`); }
+      if (hasRuntime) minutes += runtime; else missingRuntime++;
+      unknownDate++;
+      continue;
+    }
+    let item = days.get(day);
+    if (!item) {
+      item = { movies: 0, episodes: 0, minutes: 0, missingRuntime: 0, events: [] };
+      days.set(day, item);
+    }
     if (work.kind === 'movie') { item.movies++; movieEvents++; movieIds.add(work.id); }
     else { item.episodes++; episodeEvents++; showIds.add(work.id); episodeIds.add(`${work.id}:${event.season}:${event.episode}`); }
-    const runtime = event.runtime ?? work.runtime;
-    if (runtime === null || runtime === undefined) { missingRuntime++; item.missingRuntime++; } else { minutes += runtime; item.minutes += runtime; }
-    if (day === 'unknown') unknownDate++; else { item.events.push(event); days.set(day, item); }
+    if (hasRuntime) { minutes += runtime; item.minutes += runtime; } else { missingRuntime++; item.missingRuntime++; }
+    item.events.push(event);
   }
   return { total: movieEvents + episodeEvents, movieEvents, episodeEvents, movies: movieIds.size, shows: showIds.size, uniqueEpisodes: episodeIds.size, days, activeDays: days.size, minutes, missingRuntime, unknownDate };
 }

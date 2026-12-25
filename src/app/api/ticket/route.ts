@@ -134,6 +134,10 @@ export async function POST(request: Request) {
             create: { ownerId: session.ownerId, mediaId: id, filePath: name },
             update: { filePath: name },
           });
+          await tx.syncState.updateMany({
+            where: { ownerId: session.ownerId },
+            data: { dataVersion: { increment: 1 } },
+          });
           return prev?.filePath ?? null;
         });
         writtenFiles.length = 0;
@@ -169,16 +173,23 @@ export async function DELETE(request: Request) {
     if (!validMediaId(id)) return privateJson({ error: 'ITEM_NOT_FOUND' }, 404);
 
     return await withTicketLock(`${session.ownerId}:${id}`, async () => {
-      const existing = await db.ticketStub.findUnique({
-        where: { ownerId_mediaId: { ownerId: session.ownerId, mediaId: id } },
-        select: { filePath: true },
-      });
-      if (existing) {
-        await db.ticketStub.delete({ where: { ownerId_mediaId: { ownerId: session.ownerId, mediaId: id } } });
-        if (validFile(existing.filePath)) {
-          await unlink(join(dataDir(), 'tickets', existing.filePath)).catch(() => {});
-          await unlink(join(dataDir(), 'tickets', ticketMasterName(existing.filePath))).catch(() => {});
+      const existing = await db.$transaction(async tx => {
+        const prev = await tx.ticketStub.findUnique({
+          where: { ownerId_mediaId: { ownerId: session.ownerId, mediaId: id } },
+          select: { filePath: true },
+        });
+        if (prev) {
+          await tx.ticketStub.delete({ where: { ownerId_mediaId: { ownerId: session.ownerId, mediaId: id } } });
+          await tx.syncState.updateMany({
+            where: { ownerId: session.ownerId },
+            data: { dataVersion: { increment: 1 } },
+          });
         }
+        return prev;
+      });
+      if (existing && validFile(existing.filePath)) {
+        await unlink(join(dataDir(), 'tickets', existing.filePath)).catch(() => {});
+        await unlink(join(dataDir(), 'tickets', ticketMasterName(existing.filePath))).catch(() => {});
       }
       return privateJson({ ok: true });
     });

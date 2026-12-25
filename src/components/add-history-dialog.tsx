@@ -28,6 +28,7 @@ export function AddHistoryDialog({open,onOpenChange,csrf,timezone,sync,resolveTi
  },[open]);
  useEffect(()=>{
   if(!open)return;
+  let cancelled=false;
   setError('');
   setCheckNotice('');
   setHiddenBatchShows([]);
@@ -46,6 +47,7 @@ export function AddHistoryDialog({open,onOpenChange,csrf,timezone,sync,resolveTi
   }else{
    const currentId=intent.id;
    api(`/api/manual-history?id=${encodeURIComponent(currentId)}`,csrf).then(async data=>{
+    if(cancelled)return;
     const latest=data.intent as ManualIntentView|undefined;
     if(!latest)return;
     if(latest.status==='superseded'){
@@ -56,8 +58,13 @@ export function AddHistoryDialog({open,onOpenChange,csrf,timezone,sync,resolveTi
     if(latest.status==='confirmed')await onUpdated();
    }).catch(()=>{});
   }
-  refreshPending();
- },[open,timezone]);
+  api('/api/manual-history',csrf).then(data=>{
+   if(cancelled)return;
+   setPendingList(Array.isArray(data.pending)?data.pending:[]);
+   setBatchPendingShows(Array.isArray(data.batchPendingShows)?data.batchPendingShows:[]);
+  }).catch(()=>{});
+  return()=>{cancelled=true;};
+ },[open]);
  function reset(){setIntent(null);setReleaseIntentId(null);setConfirmed(false);setSelected(null);setSeason('');setEpisode('');setResults([]);setError('');setCheckNotice('');setQuery('');setUploadedTicket(undefined);setTz(timezone);setTime(localMinute(new Date().toISOString(),timezone));}
  function changeTimezone(nextTz:string){
   const nowLocal=localMinute(new Date().toISOString(),nextTz);
@@ -75,8 +82,8 @@ export function AddHistoryDialog({open,onOpenChange,csrf,timezone,sync,resolveTi
   setTz(nextTz);
  }
  async function search(){if(busy)return;setBusy(true);setError('');setSelected(null);setResults([]);try{const data=await api(`/api/catalog?action=search&query=${encodeURIComponent(query)}`,csrf);setResults(data.items);if(!data.items.length)setError('没有找到作品，试试原名或英文名。');}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
- async function choose(item:CatalogItem){setSelected(item);setSeason('');setEpisode('');setEpisodes([]);setSeasons([]);if(item.kind!=='show')return;setBusy(true);setError('');try{setSeasons((await api(`/api/catalog?action=seasons&id=${item.id}`,csrf)).seasons);}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
- async function chooseSeason(value:string){setSeason(value);setEpisode('');setEpisodes([]);if(!value||!selected)return;setBusy(true);setError('');try{setEpisodes((await api(`/api/catalog?action=episodes&id=${selected.id}&season=${value}`,csrf)).episodes);}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
+ async function choose(item:CatalogItem){if(busy)return;setSelected(item);setSeason('');setEpisode('');setEpisodes([]);setSeasons([]);if(item.kind!=='show')return;setBusy(true);setError('');try{setSeasons((await api(`/api/catalog?action=seasons&id=${item.id}`,csrf)).seasons);}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
+ async function chooseSeason(value:string){if(busy)return;setSeason(value);setEpisode('');setEpisodes([]);if(!value||!selected)return;setBusy(true);setError('');try{setEpisodes((await api(`/api/catalog?action=episodes&id=${selected.id}&season=${value}`,csrf)).episodes);}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
  async function prepare(useReleaseDate=false){
   if(!selected||busy)return;
   setBusy(true);setError('');setCheckNotice('');
@@ -98,10 +105,10 @@ export function AddHistoryDialog({open,onOpenChange,csrf,timezone,sync,resolveTi
   }catch(e){setError(isAbortError(e)?'核对请求超时，请稍后重试。':timeoutMessage(e));}
   finally{setBusy(false);}
  }
- async function submit(checkOnly=false){if(!intent)return;setBusy(true);setError('');setCheckNotice('');try{const outcome=await submitManualHistoryWithVerify(intent,checkOnly,confirmed,opts=>api('/api/manual-history'+(opts.id?'?id='+encodeURIComponent(opts.id):''),csrf,opts.body,opts.timeoutMs) as Promise<{intent:ManualIntentView}>);setIntent(outcome.intent);if(outcome.intent.status==='retryable')setConfirmed(false);if(outcome.error)setError(outcome.error);else if(checkOnly&&!outcome.confirmed&&outcome.intent.status==='uncertain')setCheckNotice('暂未在 Trakt 查到匹配记录，已保留防重发保护；若稍后落库将自动结案。');if(outcome.confirmed&&outcome.intent.id===releaseIntentId){onReleaseAdded(outcome.intent.errorCode==='ALREADY_EXISTS'?'已有这条观看记录，无需重复添加。':'已按发布日期添加观看记录。',outcome.intent.kind==='movie'?{movieTicket:{id:outcome.intent.mediaId,title:outcome.intent.title,year:outcome.intent.year,poster:outcome.intent.poster}}:undefined);return;}refreshPending();if(outcome.confirmed)await onUpdated();}finally{setBusy(false);}}
- async function verifyBatchShowItem(showId:string){setBusy(true);setError('');setCheckNotice('');try{const res=await api('/api/season-history',csrf,{action:'verify',showId,season:'all'},80000) as {confirmedCount:number};refreshPending();if(res.confirmedCount>0){setCheckNotice(`已从 Trakt 核实确认 ${res.confirmedCount} 集并更新本地记录。`);await onUpdated();}else{setCheckNotice('暂未在 Trakt 查到该剧集的待核验剧集，已继续保留防重发保护；你可隐藏提示并继续添加其他作品。');}}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
+ async function submit(checkOnly=false){if(!intent||busy)return;setBusy(true);setError('');setCheckNotice('');try{const outcome=await submitManualHistoryWithVerify(intent,checkOnly,confirmed,opts=>api('/api/manual-history'+(opts.id?'?id='+encodeURIComponent(opts.id):''),csrf,opts.body,opts.timeoutMs) as Promise<{intent:ManualIntentView}>);setIntent(outcome.intent);if(outcome.intent.status==='retryable')setConfirmed(false);if(outcome.error)setError(outcome.error);else if(checkOnly&&!outcome.confirmed&&outcome.intent.status==='uncertain')setCheckNotice('暂未在 Trakt 查到匹配记录，已保留防重发保护；若稍后落库将自动结案。');if(outcome.confirmed&&outcome.intent.id===releaseIntentId){onReleaseAdded(outcome.intent.errorCode==='ALREADY_EXISTS'?'已有这条观看记录，无需重复添加。':'已按发布日期添加观看记录。',outcome.intent.kind==='movie'?{movieTicket:{id:outcome.intent.mediaId,title:outcome.intent.title,year:outcome.intent.year,poster:outcome.intent.poster}}:undefined);return;}refreshPending();if(outcome.confirmed)await onUpdated();}finally{setBusy(false);}}
+ async function verifyBatchShowItem(showId:string){if(busy)return;setBusy(true);setError('');setCheckNotice('');try{const res=await api('/api/season-history',csrf,{action:'verify',showId,season:'all',includePreview:false},80000) as {confirmedCount:number};refreshPending();if(res.confirmedCount>0){setCheckNotice(`已从 Trakt 核实确认 ${res.confirmedCount} 集并更新本地记录。`);await onUpdated();}else{setCheckNotice('暂未在 Trakt 查到该剧集的待核验剧集，已继续保留防重发保护；你可隐藏提示并继续添加其他作品。');}}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
  const visibleBatchShows=batchPendingShows.filter(item=>!hiddenBatchShows.includes(item.showId));
- async function dismissPendingItem(targetId:string){setBusy(true);setError('');setCheckNotice('');try{const data=await api('/api/manual-history',csrf,{action:'dismiss_uncertain',id:targetId},30000);const next=data.intent as ManualIntentView;refreshPending();if(next.status==='confirmed'){if(intent?.id===targetId)setIntent(next);await onUpdated();}else if(intent?.id===targetId){setIntent(null);}}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
+ async function dismissPendingItem(targetId:string){if(busy)return;setBusy(true);setError('');setCheckNotice('');try{const data=await api('/api/manual-history',csrf,{action:'dismiss_uncertain',id:targetId},30000);const next=data.intent as ManualIntentView;refreshPending();if(next.status==='confirmed'){if(intent?.id===targetId)setIntent(next);await onUpdated();}else if(intent?.id===targetId){setIntent(null);}}catch(e){setError(timeoutMessage(e));}finally{setBusy(false);}}
  const uncertain=!!intent&&(!!intent.inProgress||['sending','checking','uncertain'].includes(intent.status)),success=intent?.status==='confirmed',alreadyExistedOnPrepare=success&&intent.errorCode==='ALREADY_EXISTS'&&!intent.sent;
  const followUpSyncNote=success&&!alreadyExistedOnPrepare&&sync?(sync.status==='failed'&&sync.errorCode==='HISTORY_CHANGED'?`${intent.kind==='episode'?'记录':'电影'}已添加，Trakt 历史正在变化，将自动重试校对`:sync.status==='pending'||sync.status==='running'?'后续增量校对正在后台进行，不会重复添加。':sync.status==='failed'?`后续校对暂未完成（${sync.errorCode||'SYNC_FAILED'}），将自动重试，无需重新添加。`:!sync.pendingManualKind?'近期记录增量校对已完成。':''):'';
  return <Dialog open={open} onOpenChange={value=>{if(!busy)onOpenChange(value);}} title="添加观影记录"><div className="add-history-form">

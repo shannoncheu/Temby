@@ -50,10 +50,15 @@ export function planSeason(
   numbers.add(key);
   const normalizedAny = parseFirstAiredMinute(episode.first_aired);
   const released = releasedMinuteIso(episode.first_aired, now);
+  const epSlot = 'S' + episodeSeason + 'E' + number;
   if (watched.has(key)) alreadyWatched++;
-  else if (reserved.has(id) || (normalizedAny && reserved.has(id + '@' + normalizedAny))) {
+  else if (
+   reserved.has(id) ||
+   reserved.has(epSlot) ||
+   (normalizedAny && (reserved.has(id + '@' + normalizedAny) || reserved.has(epSlot + '@' + normalizedAny)))
+  ) {
    pending++;
-   if (batchPendingIds.has(id)) batchPending++;
+   if (batchPendingIds.has(id) || batchPendingIds.has(epSlot)) batchPending++;
   }
   else if (!released) unavailable++;
   else plan.push({ id, season: episodeSeason, number, watchedAt: released });
@@ -75,7 +80,7 @@ async function loadPlan(ownerId: string, { showId, season }: Target, token: stri
   }),
   db.manualHistoryIntent.findMany({
    where: { ownerId, showTraktId: showId, season: season === 'all' ? { gt: 0 } : season },
-   select: { targetTraktId: true, watchedAt: true, status: true, sentAt: true, updatedAt: true },
+   select: { targetTraktId: true, season: true, episode: true, watchedAt: true, status: true, sentAt: true, updatedAt: true },
   }),
  ]);
  const seasons = object(progress.data).seasons;
@@ -112,8 +117,22 @@ async function loadPlan(ownerId: string, { showId, season }: Target, token: stri
   if (!row.sentAt && ['draft', 'retryable'].includes(row.status) && row.updatedAt.getTime() < expiredCutoff) return false;
   return true;
  });
- const reserved = new Set(activeIntents.flatMap(row => [row.targetTraktId + '@' + row.watchedAt.toISOString(), ...(row.sentAt ? [row.targetTraktId] : [])]));
- const batchPendingIds = new Set(intents.filter(row => row.status === 'batch_pending').map(row => row.targetTraktId));
+ const reserved = new Set(activeIntents.flatMap(row => {
+  const ts = row.watchedAt.toISOString();
+  const keys = [row.targetTraktId + '@' + ts];
+  if (row.sentAt) keys.push(row.targetTraktId);
+  if (row.season !== null && row.episode !== null) {
+   const slot = 'S' + row.season + 'E' + row.episode;
+   keys.push(slot + '@' + ts);
+   if (row.sentAt) keys.push(slot);
+  }
+  return keys;
+ }));
+ const batchPendingIds = new Set(intents.filter(row => row.status === 'batch_pending').flatMap(row => {
+  const keys = [row.targetTraktId];
+  if (row.season !== null && row.episode !== null) keys.push('S' + row.season + 'E' + row.episode);
+  return keys;
+ }));
  return planSeason(episodeRows, season, watched, reserved, Date.now(), batchPendingIds);
 }
 
@@ -160,42 +179,92 @@ export async function importShowHistory(ownerId: string, showId: string, deadlin
  }
  if (seen.size !== (total ?? 0)) throw new Error('REMOTE_CHECK_FAILED');
 
- const runImportTx = async (tx: Prisma.TransactionClient) => {
-  if (rows.length > 0) {
-   await tx.media.upsert({ where: { id: rows[0].media.id }, create: rows[0].media, update: {} });
-   const episodes = new Map<string, NonNullable<(typeof rows)[number]['episode']>>();
-   for (const r of rows) if (r.episode) episodes.set(r.episode.id, r.episode);
-   for (const ep of episodes.values()) {
-    await tx.episode.upsert({ where: { id: ep.id }, create: ep, update: { ...ep, runtime: ep.runtime ?? undefined, title: ep.title ?? undefined } });
+ const runTx = <T>(fn: (tx: Prisma.TransactionClient) => Promise<T>) =>
+  ownerLease !== undefined
+   ? withOwnerLease(ownerId, ownerLease, fn, { timeout: 30_000, maxWait: 10_000 })
+   : db.$transaction(fn, { timeout: 30_000, maxWait: 10_000 });
+ if (rows.length === 0) {
+  const confirmedCount = await runTx(tx => reconcileBatchHistory(tx, ownerId));
+  return { confirmedCount };
+ }
+ const CHUNK_SIZE = 200;
+ const importedStamp = new Date(Math.max(Date.now(), minImportedAtMs));
+ let confirmedCount = 0;
+ for (let offset = 0; offset < rows.length; offset += CHUNK_SIZE) {
+  const chunk = rows.slice(offset, offset + CHUNK_SIZE);
+  const isFirst = offset === 0;
+  const isLast = offset + CHUNK_SIZE >= rows.length;
+  const res = await runTx(async tx => {
+   if (isFirst) {
+    await tx.media.upsert({ where: { id: rows[0].media.id }, create: rows[0].media, update: {} });
    }
-   const existingById = new Map((await tx.watchEvent.findMany({
-    where: { ownerId, id: { in: rows.map(r => r.event.id) } },
-    select: { id: true, watchedAt: true, episodeId: true, action: true },
-   })).map(e => [e.id, e]));
-   const importedStamp = new Date(Math.max(Date.now(), minImportedAtMs));
-   for (const r of rows) {
-    const existing = existingById.get(r.event.id);
-    if (existing) {
-     const prevMs = existing.watchedAt?.getTime() ?? null;
-     const nextMs = r.event.watchedAt?.getTime() ?? null;
-     if (prevMs !== nextMs || existing.episodeId !== r.event.episodeId || existing.action !== r.event.action) {
-      await tx.watchEvent.update({ where: { id: r.event.id }, data: { watchedAt: r.event.watchedAt, episodeId: r.event.episodeId, action: r.event.action } });
-      const prevMin = existing.watchedAt ? parseFirstAiredMinute(existing.watchedAt.toISOString()) : null;
-      const nextMin = r.event.watchedAt ? parseFirstAiredMinute(r.event.watchedAt.toISOString()) : null;
-      if (prevMin !== nextMin) {
-       await tx.manualHistoryIntent.updateMany({ where: { ownerId, status: 'confirmed', remoteEventId: r.event.id }, data: { status: 'superseded', errorCode: 'DATE_CHANGED' } });
-      }
-     }
-    } else {
-     await tx.watchEvent.create({ data: { ...r.event, ownerId, importedAt: importedStamp } });
+   const episodes = new Map<string, NonNullable<(typeof rows)[number]['episode']>>();
+   const eventById = new Map<string, (typeof rows)[number]['event']>();
+   for (const r of chunk) {
+    if (r.episode) episodes.set(r.episode.id, r.episode);
+    eventById.set(r.event.id, r.event);
+   }
+   const [existingEpisodes, existingEvents] = await Promise.all([
+    episodes.size
+     ? tx.episode.findMany({ where: { id: { in: [...episodes.keys()] } }, select: { id: true, showId: true, season: true, number: true, title: true, runtime: true } }).then(list => new Map(list.map(e => [e.id, e])))
+     : Promise.resolve(new Map<string, { id: string; showId: string; season: number; number: number; title: string | null; runtime: number | null }>()),
+    eventById.size
+     ? tx.watchEvent.findMany({ where: { ownerId, id: { in: [...eventById.keys()] } }, select: { id: true, watchedAt: true, episodeId: true, action: true } }).then(list => new Map(list.map(e => [e.id, e])))
+     : Promise.resolve(new Map<string, { id: string; watchedAt: Date | null; episodeId: string | null; action: string }>()),
+   ]);
+   const newEpisodes: NonNullable<(typeof rows)[number]['episode']>[] = [];
+   const changedEpisodes: NonNullable<(typeof rows)[number]['episode']>[] = [];
+   let epArchiveMutated = false;
+   for (const ep of episodes.values()) {
+    const ex = existingEpisodes.get(ep.id);
+    if (!ex) { newEpisodes.push(ep); epArchiveMutated = true; continue; }
+    const archiveDiff = ex.showId !== ep.showId || ex.season !== ep.season || ex.number !== ep.number || (ep.runtime != null && ep.runtime !== ex.runtime);
+    const titleDiff = ep.title != null && ep.title !== ex.title;
+    if (archiveDiff) epArchiveMutated = true;
+    if (archiveDiff || titleDiff) {
+     changedEpisodes.push(ep);
     }
    }
-  }
-  return await reconcileBatchHistory(tx, ownerId);
- };
- const confirmedCount = ownerLease !== undefined
-  ? await withOwnerLease(ownerId, ownerLease, runImportTx, { timeout: 30_000, maxWait: 10_000 })
-  : await db.$transaction(runImportTx, { timeout: 30_000, maxWait: 10_000 });
+   if (newEpisodes.length) await tx.episode.createMany({ data: newEpisodes });
+   for (const ep of changedEpisodes) {
+    await tx.episode.update({ where: { id: ep.id }, data: { ...ep, runtime: ep.runtime ?? undefined, title: ep.title ?? undefined } });
+   }
+   const newEvents: (typeof rows)[number]['event'][] = [];
+   const changedEvents: { event: (typeof rows)[number]['event']; prevWatchedAt: Date | null }[] = [];
+   let eventArchiveMutated = false;
+   for (const ev of eventById.values()) {
+    const existing = existingEvents.get(ev.id);
+    if (existing) {
+     const prevMs = existing.watchedAt?.getTime() ?? null;
+     const nextMs = ev.watchedAt?.getTime() ?? null;
+     const archiveDiff = prevMs !== nextMs || existing.episodeId !== ev.episodeId;
+     if (archiveDiff) eventArchiveMutated = true;
+     if (archiveDiff || existing.action !== ev.action) {
+      changedEvents.push({ event: ev, prevWatchedAt: existing.watchedAt });
+     }
+    } else {
+     newEvents.push(ev);
+     eventArchiveMutated = true;
+    }
+   }
+   if (newEvents.length) {
+    await tx.watchEvent.createMany({ data: newEvents.map(ev => ({ ...ev, ownerId, importedAt: importedStamp })) });
+   }
+   for (const { event: ev, prevWatchedAt } of changedEvents) {
+    await tx.watchEvent.update({ where: { id: ev.id }, data: { watchedAt: ev.watchedAt, episodeId: ev.episodeId, action: ev.action } });
+    const prevMin = prevWatchedAt ? parseFirstAiredMinute(prevWatchedAt.toISOString()) : null;
+    const nextMin = ev.watchedAt ? parseFirstAiredMinute(ev.watchedAt.toISOString()) : null;
+    if (prevMin !== nextMin) {
+     await tx.manualHistoryIntent.updateMany({ where: { ownerId, status: 'confirmed', remoteEventId: ev.id }, data: { status: 'superseded', errorCode: 'DATE_CHANGED' } });
+    }
+   }
+   if (epArchiveMutated || eventArchiveMutated) {
+    await tx.syncState.updateMany({ where: { ownerId }, data: { dataVersion: { increment: 1 } } });
+   }
+   return isLast ? await reconcileBatchHistory(tx, ownerId) : 0;
+  });
+  confirmedCount += res;
+ }
  return { confirmedCount };
 }
 
@@ -215,7 +284,11 @@ export async function syncShowBatchHistory(ownerId: string, showId: string) {
  }
 }
 
-export async function verifySeasonPending(ownerId: string, target: Target) {
+type SeasonPreview = Awaited<ReturnType<typeof previewSeason>>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview?: true): Promise<{ confirmedCount: number; preview: SeasonPreview }>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview: false): Promise<{ confirmedCount: number }>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview: boolean): Promise<{ confirmedCount: number; preview?: SeasonPreview }>;
+export async function verifySeasonPending(ownerId: string, target: Target, includePreview = true): Promise<{ confirmedCount: number; preview?: SeasonPreview }> {
  if (await db.historyDateEdit.findFirst({ where: { activeOwnerKey: ownerId } })) throw new Error('SYNC_BUSY');
  const lease = await acquireOwnerLease(ownerId, SYNC_LEASE_MS);
  if (!lease) throw new Error('SYNC_BUSY');
@@ -227,6 +300,7 @@ export async function verifySeasonPending(ownerId: string, target: Target) {
  } finally {
   await releaseOwnerLease(ownerId, lease);
  }
+ if (!includePreview) return { confirmedCount };
  const preview = await previewSeason(ownerId, target);
  return { confirmedCount, preview };
 }

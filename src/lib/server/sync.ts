@@ -116,7 +116,7 @@ async function verifyEpisodeGroupInShow(
  showTraktId:string,
  items:{intentId:string;targetTraktId:string;intentWatchedAt:Date;localWatchedAt:Date|null;remoteEventId:string;isDateEdit?:boolean}[],
  windowCutoff:Date|null,
-):Promise<{verified:boolean;dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;minuteChanged:boolean;isDateEdit?:boolean}[]}>{
+):Promise<{verified:boolean;dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;watchedAtChanged:boolean;minuteChanged:boolean;isDateEdit?:boolean}[]}>{
  if(!/^\d+$/.test(showTraktId))return {verified:false,dateUpdates:[]};
  try{
   const expectedMediaId=`show:${showTraktId}`;
@@ -141,7 +141,7 @@ async function verifyEpisodeGroupInShow(
    if(remaining.size===0)break;
   }
   if(remaining.size>0&&seen.size!==(total??0))return {verified:false,dateUpdates:[]};
-  const dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
+  const dateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;watchedAtChanged:boolean;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
   for(const item of items){
    const remote=remoteMap.get(item.remoteEventId);
    if(!remote||remote.mediaId!==expectedMediaId||remote.episodeId!==item.targetTraktId){
@@ -159,7 +159,7 @@ async function verifyEpisodeGroupInShow(
      // Moved into the recent sync window yet wasn't seen in the recent scan: escalate to safe full reconciliation.
      return {verified:false,dateUpdates:[]};
     }
-    dateUpdates.push({eventId:item.remoteEventId,intentId:item.intentId,watchedAt:remote.watchedAt,minuteChanged:remoteMin!==intentMin,isDateEdit:item.isDateEdit});
+    dateUpdates.push({eventId:item.remoteEventId,intentId:item.intentId,watchedAt:remote.watchedAt,watchedAtChanged:remoteMs!==localMs,minuteChanged:remoteMin!==intentMin,isDateEdit:item.isDateEdit});
    }
   }
   return {verified:true,dateUpdates};
@@ -171,9 +171,11 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
  if(!leaseToken)return {busy:true};
  let runId='';
  let prevCheckedMs=0;
+ let prevFailures=0;
  try {
   let state=await db.syncState.findUniqueOrThrow({where:{ownerId}});
   prevCheckedMs=state.lastCheckedAt?.getTime()??0;
+  prevFailures=state.consecutiveFailures??0;
   if(!forceFull&&state.retryAt&&state.retryAt.getTime()>Date.now())return {deferred:true};
   const activity=activityStamp((await ownerRead(ownerId,'/sync/last_activities')).data);
   const checkedAt=new Date(Math.max(Date.now(),prevCheckedMs+1));
@@ -183,7 +185,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
    const full=forceFull||!state.lastSuccessfulAt||!state.lastReconciledAt||Date.now()-state.lastReconciledAt.getTime()>DAY;
    if(!full&&state.status==='complete'&&state.capturedActivity===activity){
     await withOwnerLease(ownerId,leaseToken,async tx=>{
-     await tx.syncState.update({where:{ownerId},data:{lastCheckedAt:checkedAt,...(state.errorCode||state.retryAt?{errorCode:null,retryAt:null}:{})}});
+     await tx.syncState.update({where:{ownerId},data:{lastCheckedAt:checkedAt,...(state.errorCode||state.retryAt||prevFailures?{errorCode:null,retryAt:null,consecutiveFailures:0}:{})}});
      await reconcileBatchHistory(tx,ownerId);
     });
     prevCheckedMs=checkedAt.getTime();
@@ -243,26 +245,71 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      if(!(await stillHoldsOwnerLease(ownerId,leaseToken,tx)))throw new Error('SYNC_BUSY');
      const mediaMap=new Map<string,(typeof rows)[number]['media']>();
      const episodeMap=new Map<string,NonNullable<(typeof rows)[number]['episode']>>();
+     const eventById=new Map<string,(typeof rows)[number]['event']>();
      for(const row of rows){
       if(!mediaMap.has(row.media.id))mediaMap.set(row.media.id,row.media);
       if(row.episode)episodeMap.set(row.episode.id,row.episode);
+      eventById.set(row.event.id,row.event);
      }
-     const [existingIds,existingMediaIds]=await Promise.all([
-      full?Promise.resolve<Set<string>|null>(null):tx.watchEvent.findMany({where:{ownerId,id:{in:rows.map(r=>r.event.id)}},select:{id:true}}).then(list=>new Set(list.map(r=>r.id))),
+     const [existingMediaIds,existingEpisodes,existingEvents]=await Promise.all([
       mediaMap.size?tx.media.findMany({where:{id:{in:[...mediaMap.keys()]}},select:{id:true}}).then(list=>new Set(list.map(r=>r.id))):Promise.resolve(new Set<string>()),
+      episodeMap.size?tx.episode.findMany({where:{id:{in:[...episodeMap.keys()]}},select:{id:true,showId:true,season:true,number:true,title:true,runtime:true}}).then(list=>new Map(list.map(e=>[e.id,e]))):Promise.resolve(new Map<string,{id:string;showId:string;season:number;number:number;title:string|null;runtime:number|null}>()),
+      eventById.size?tx.watchEvent.findMany({where:{id:{in:[...eventById.keys()]}},select:{id:true,ownerId:true,mediaId:true,episodeId:true,watchedAt:true,action:true}}).then(list=>new Map(list.map(e=>[e.id,e]))):Promise.resolve(new Map<string,{id:string;ownerId:string;mediaId:string;episodeId:string|null;watchedAt:Date|null;action:string}>()),
      ]);
-     for(const [mediaId,media] of mediaMap){
-      // History snapshots must not overwrite hydrated translations, artwork or current metadata.
-      if(!existingMediaIds.has(mediaId))await tx.media.create({data:media});
-     }
+     // History snapshots must not overwrite hydrated translations, artwork or current metadata.
+     const newMedia=[...mediaMap.values()].filter(m=>!existingMediaIds.has(m.id));
+     if(newMedia.length)await tx.media.createMany({data:newMedia});
+     const newEpisodes:NonNullable<(typeof rows)[number]['episode']>[]=[];
+     const changedEpisodes:NonNullable<(typeof rows)[number]['episode']>[]=[];
+     let epArchiveMutated=false;
      for(const ep of episodeMap.values()){
-      await tx.episode.upsert({where:{id:ep.id},create:ep,update:{...ep,runtime:ep.runtime??undefined,title:ep.title??undefined}});
+      const ex=existingEpisodes.get(ep.id);
+      if(!ex){newEpisodes.push(ep);epArchiveMutated=true;continue;}
+      const archiveDiff=ex.showId!==ep.showId||ex.season!==ep.season||ex.number!==ep.number||(ep.runtime!=null&&ep.runtime!==ex.runtime);
+      const titleDiff=ep.title!=null&&ep.title!==ex.title;
+      if(archiveDiff)epArchiveMutated=true;
+      if(archiveDiff||titleDiff){
+       changedEpisodes.push(ep);
+      }
      }
-     for(const row of rows){
-      if(existingIds&&!existingIds.has(row.event.id))newInWindow++;
-      await tx.watchEvent.upsert({where:{id:row.event.id},create:{...row.event,ownerId,seenRun:runId,...(state.snapshotAt?{importedAt:state.snapshotAt}:{})},update:{...row.event,seenRun:runId}});
+     if(newEpisodes.length)await tx.episode.createMany({data:newEpisodes});
+     for(const ep of changedEpisodes){
+      await tx.episode.update({where:{id:ep.id},data:{...ep,runtime:ep.runtime??undefined,title:ep.title??undefined}});
      }
-     const renewed=await tx.syncState.updateMany({where:{AND:[{ownerId},{leaseExpiresAt:leaseToken},{leaseExpiresAt:{gt:new Date()}}]},data:{completedPage:page,expectedCount:total,completedCount:{increment:rows.length},leaseExpiresAt:nextLease}});
+     if(!full){
+      for(const row of rows){
+       const ex=existingEvents.get(row.event.id);
+       if(!ex||ex.ownerId!==ownerId)newInWindow++;
+      }
+     }
+     const newEvents:(typeof rows)[number]['event'][]=[];
+     const unchangedEventIds:string[]=[];
+     const changedEvents:(typeof rows)[number]['event'][]=[];
+     let eventArchiveMutated=false;
+     for(const ev of eventById.values()){
+      const ex=existingEvents.get(ev.id);
+      if(!ex){newEvents.push(ev);eventArchiveMutated=true;continue;}
+      const prevMs=ex.watchedAt?.getTime()??null;
+      const nextMs=ev.watchedAt?.getTime()??null;
+      const archiveDiff=ex.mediaId!==ev.mediaId||ex.episodeId!==ev.episodeId||prevMs!==nextMs;
+      if(archiveDiff)eventArchiveMutated=true;
+      if(!archiveDiff&&ex.action===ev.action){
+       unchangedEventIds.push(ev.id);
+      }else{
+       changedEvents.push(ev);
+      }
+     }
+     if(newEvents.length){
+      await tx.watchEvent.createMany({data:newEvents.map(ev=>({...ev,ownerId,seenRun:runId,...(state.snapshotAt?{importedAt:state.snapshotAt}:{})}))});
+     }
+     if(unchangedEventIds.length){
+      await tx.watchEvent.updateMany({where:{id:{in:unchangedEventIds}},data:{seenRun:runId}});
+     }
+     for(const ev of changedEvents){
+      await tx.watchEvent.update({where:{id:ev.id},data:{...ev,seenRun:runId}});
+     }
+     const pageMutated=newMedia.length>0||epArchiveMutated||eventArchiveMutated;
+     const renewed=await tx.syncState.updateMany({where:{AND:[{ownerId},{leaseExpiresAt:leaseToken},{leaseExpiresAt:{gt:new Date()}}]},data:{completedPage:page,expectedCount:total,completedCount:{increment:rows.length},leaseExpiresAt:nextLease,...(pageMutated?{dataVersion:{increment:1}}:{})}});
      if(!renewed.count)throw new Error('SYNC_BUSY');
     },{timeout:30000,maxWait:10000});
     leaseToken=nextLease;
@@ -284,8 +331,8 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
   if(seen!==total)throw new Error('PAGINATION_INCOMPLETE');
   if(full){
    await withOwnerLease(ownerId,leaseToken,async tx=>{
-    await tx.watchEvent.deleteMany({where:{ownerId,OR:[{seenRun:null},{seenRun:{not:runId}}]}});
-    await tx.syncState.update({where:{ownerId},data:{lastReconciledAt:new Date()}});
+    const deleted=await tx.watchEvent.deleteMany({where:{ownerId,OR:[{seenRun:null},{seenRun:{not:runId}}]}});
+    await tx.syncState.update({where:{ownerId},data:{lastReconciledAt:new Date(),...(deleted.count>0?{dataVersion:{increment:1}}:{})}});
    },{timeout:30000,maxWait:10000});
   }else{
    // Prefer targeted single-show import for pending batch backfills before deciding on a full account rescan.
@@ -314,7 +361,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
     const [confirmedManuals,confirmedDateEdits]=await Promise.all([
      db.manualHistoryIntent.findMany({
       where:{ownerId,status:'confirmed',remoteEventId:{not:null},confirmedAt:{gte:state.lastSuccessfulAt}},
-      select:{id:true,kind:true,targetTraktId:true,showTraktId:true,watchedAt:true,remoteEventId:true},
+      select:{id:true,kind:true,targetTraktId:true,showTraktId:true,season:true,episode:true,watchedAt:true,remoteEventId:true},
      }),
      db.historyDateEditItem.findMany({
       where:{status:'confirmed',newEventId:{not:null},operation:{ownerId,status:'confirmed',updatedAt:{gte:state.lastSuccessfulAt}}},
@@ -325,11 +372,16 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      let allVerified=true,usedRemoteLookup=false;
      const unSeenShowGroups=new Map<string,{intentId:string;targetTraktId:string;intentWatchedAt:Date;localWatchedAt:Date|null;remoteEventId:string;isDateEdit?:boolean}[]>();
      const unSeenSingles:{kind:string;targetTraktId:string;watchedAt:Date;localWatchedAt:Date|null;remoteEventId:string}[]=[];
-     const pendingDateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
+     const pendingDateUpdates:{eventId:string;intentId:string;watchedAt:Date|null;watchedAtChanged:boolean;minuteChanged:boolean;isDateEdit?:boolean}[]=[];
      for(const manual of confirmedManuals){
-      const event=await db.watchEvent.findFirst({where:{id:manual.remoteEventId!,ownerId},select:{id:true,episodeId:true,watchedAt:true,seenRun:true}});
+      const event=await db.watchEvent.findFirst({where:{id:manual.remoteEventId!,ownerId},select:{id:true,mediaId:true,episodeId:true,watchedAt:true,seenRun:true,episode:{select:{season:true,number:true}}}});
       if(!event){allVerified=false;break;}
-      if(manual.kind==='episode'&&event.episodeId!==manual.targetTraktId){allVerified=false;break;}
+      if(manual.kind==='episode'){
+       const expectedMediaId=manual.showTraktId?`show:${manual.showTraktId}`:null;
+       const exactMatch=event.episodeId===manual.targetTraktId&&(!expectedMediaId||event.mediaId===expectedMediaId);
+       const slotMatch=expectedMediaId!==null&&event.mediaId===expectedMediaId&&manual.season!==null&&manual.episode!==null&&event.episode?.season===manual.season&&event.episode?.number===manual.episode;
+       if(!exactMatch&&!slotMatch){allVerified=false;break;}
+      }
       if(event.seenRun===runId){
        const eventMin=event.watchedAt?minuteIso(event.watchedAt.toISOString()):null;
        if(eventMin!==minuteIso(manual.watchedAt.toISOString())){
@@ -339,7 +391,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
       }
       if(manual.kind==='episode'&&manual.showTraktId){
        const list=unSeenShowGroups.get(manual.showTraktId)??[];
-       list.push({intentId:manual.id,targetTraktId:manual.targetTraktId,intentWatchedAt:manual.watchedAt,localWatchedAt:event.watchedAt,remoteEventId:manual.remoteEventId!});
+       list.push({intentId:manual.id,targetTraktId:event.episodeId??manual.targetTraktId,intentWatchedAt:manual.watchedAt,localWatchedAt:event.watchedAt,remoteEventId:manual.remoteEventId!});
        unSeenShowGroups.set(manual.showTraktId,list);
       }else{
        unSeenSingles.push({kind:manual.kind,targetTraktId:manual.targetTraktId,watchedAt:manual.watchedAt,localWatchedAt:event.watchedAt,remoteEventId:manual.remoteEventId!});
@@ -384,11 +436,18 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
      }
      if(allVerified&&pendingDateUpdates.length>0){
       await withOwnerLease(ownerId,leaseToken,async tx=>{
+       let eventUpdated=false;
        for(const u of pendingDateUpdates){
-        await tx.watchEvent.updateMany({where:{id:u.eventId,ownerId},data:{watchedAt:u.watchedAt}});
+        if(u.watchedAtChanged){
+         const res=await tx.watchEvent.updateMany({where:{id:u.eventId,ownerId},data:{watchedAt:u.watchedAt}});
+         if(res.count>0)eventUpdated=true;
+        }
         if(u.minuteChanged&&!u.isDateEdit){
          await tx.manualHistoryIntent.updateMany({where:{id:u.intentId,ownerId,status:'confirmed'},data:{status:'superseded',errorCode:'DATE_CHANGED'}});
         }
+       }
+       if(eventUpdated){
+        await tx.syncState.update({where:{ownerId},data:{dataVersion:{increment:1}}});
        }
       });
      }
@@ -397,7 +456,7 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
    }
    if(countMismatch||deletedInWindow>0||(offWindowSuspicious&&!explainedByManual)){
     // Force a full reconciliation on the next tick; lease stays held until finally so overlapping callers cannot enter early.
-    await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'pending',runId:null,lastReconciledAt:null,mode:'full',completedCount:0,expectedCount:null}}));
+    await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'pending',runId:null,lastReconciledAt:null,mode:'full',completedPage:0,completedCount:0,expectedCount:null,retryAt:null}}));
     return {reconcileRequired:true};
    }
   }
@@ -409,16 +468,24 @@ export async function syncOwner(ownerId:string,forceFull=false,opts?:{maxPagesPe
    ]);
    const maxConfirmedAt=confirmedAgg._max.confirmedAt?.getTime()??0;
    const maxEditUpdatedAt=editAgg._max.updatedAt?.getTime()??0;
-   await tx.syncState.update({where:{ownerId},data:{status:'complete',mode:full?'full':'recent',runId:null,lastSuccessfulAt:new Date(Math.max(Date.now(),state.snapshotAt?.getTime()??0,(state.lastSuccessfulAt?.getTime()??0)+1,maxConfirmedAt?maxConfirmedAt+1:0,maxEditUpdatedAt?maxEditUpdatedAt+1:0)),errorCode:null,retryAt:null}});
+   await tx.syncState.update({where:{ownerId},data:{status:'complete',mode:full?'full':'recent',runId:null,lastSuccessfulAt:new Date(Math.max(Date.now(),state.snapshotAt?.getTime()??0,(state.lastSuccessfulAt?.getTime()??0)+1,maxConfirmedAt?maxConfirmedAt+1:0,maxEditUpdatedAt?maxEditUpdatedAt+1:0)),errorCode:null,retryAt:null,consecutiveFailures:0}});
   });
   return {complete:true,total};
  }catch(error){
   const code=safeError(error);
   if(code==='SYNC_BUSY')return {busy:true};
-  const rawRetry=error instanceof TraktError&&Number.isFinite(error.retryAfter)?error.retryAfter:60;
-  const retry=Math.min(86400,Math.max(60,Math.ceil(rawRetry)));
+  const nextFailures=prevFailures+1;
+  let retry:number;
+  if(error instanceof TraktError&&error.status===429){
+   const rawRetry=Number.isFinite(error.retryAfter)?error.retryAfter:60;
+   retry=Math.min(86400,Math.max(60,Math.ceil(rawRetry)));
+  }else if(code==='HISTORY_CHANGED'){
+   retry=Math.min(600,60*2**Math.min(nextFailures-1,3));
+  }else{
+   retry=Math.min(3600,60*2**Math.min(nextFailures-1,6));
+  }
   try{
-   await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'failed',lastCheckedAt:new Date(Math.max(Date.now(),prevCheckedMs+1)),errorCode:code,retryAt:new Date(Date.now()+retry*1000),...(['HISTORY_CHANGED','PAGINATION_INCOMPLETE'].includes(code)?{runId:null}: {})}}));
+   await withOwnerLease(ownerId,leaseToken,tx=>tx.syncState.update({where:{ownerId},data:{status:'failed',lastCheckedAt:new Date(Math.max(Date.now(),prevCheckedMs+1)),errorCode:code,consecutiveFailures:nextFailures,retryAt:new Date(Date.now()+retry*1000),...(['HISTORY_CHANGED','PAGINATION_INCOMPLETE','PAGINATION_INVALID'].includes(code)?{runId:null}:{})}}));
   }catch(leaseError){
    if(leaseError instanceof Error&&leaseError.message==='SYNC_BUSY')return {busy:true};
    throw leaseError;

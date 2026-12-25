@@ -7,9 +7,10 @@ import { dailyBackup } from './backup';
 import { drainDateEdit } from './history-date-edit';
 import { cleanupArtwork } from './artwork-cleanup';
 const state=globalThis as unknown as {cinemaWorker?:ReturnType<typeof setInterval>};
-let active=false,lastArtworkCleanup=0,lastWalCheck=0;
+let active=false,lastArtworkCleanup=0,lastWalCheck=0,backupFailures=0,backupRetryAt=0,artworkRetryAt=0,walRetryAt=0;
 const WAL_THRESHOLD_BYTES=2*1024*1024;
 const WAL_TRUNCATE_BYTES=8*1024*1024;
+const isArchiveMode=()=>process.env.SOURCE_ARCHIVE_MODE==='true';
 // Log only stable error codes and timestamps: never credentials, response bodies or watch history.
 function report(step:string,error:unknown){console.error(`[worker] ${new Date().toISOString()} ${step} failed: ${safeError(error)}${error instanceof Error&&safeError(error)==='REQUEST_FAILED'?` (${error.name})`:''}`);}
 
@@ -31,7 +32,7 @@ export async function maybeCheckpointWal(force=false){
  * while daily backup and local housekeeping run independently whenever local data exists.
  */
 export async function runWorkerTick(){
- if(active)return;active=true;
+ if(active||isArchiveMode())return;active=true;
  try{
   if(authReady()){
    let owners:{id:string}[]=[];
@@ -51,22 +52,44 @@ export async function runWorkerTick(){
    }
   }
   let backedUp=false;
-  try{
-   if((await db.owner.count({take:1}))>0){backedUp=await dailyBackup();}
-  }catch(error){report('backup',error);}
-  if(Date.now()-lastArtworkCleanup>86400000){
-   lastArtworkCleanup=Date.now();
-   try{const r=await cleanupArtwork();if(r.mediaRemoved||r.episodesRemoved||r.intentsRemoved||r.dateEditsRemoved||r.filesRemoved)console.log(`[worker] ${new Date().toISOString()} artwork cleanup: ${r.mediaRemoved} media, ${r.episodesRemoved} episodes, ${r.intentsRemoved} intents, ${r.dateEditsRemoved} date edits, ${r.filesRemoved} files`);}catch(error){report('artwork cleanup',error);}
+  if(Date.now()>=backupRetryAt){
+   try{
+    if((await db.owner.count({take:1}))>0){backedUp=await dailyBackup();}
+    backupFailures=0;
+    backupRetryAt=0;
+   }catch(error){
+    backupFailures++;
+    const delayMs=Math.min(60,5*2**Math.min(backupFailures-1,4))*60*1000;
+    backupRetryAt=Date.now()+delayMs;
+    report('backup',error);
+   }
+  }
+  if(Date.now()>=artworkRetryAt&&Date.now()-lastArtworkCleanup>86400000){
+   try{
+    const r=await cleanupArtwork();
+    lastArtworkCleanup=Date.now();
+    artworkRetryAt=0;
+    if(r.mediaRemoved||r.episodesRemoved||r.intentsRemoved||r.dateEditsRemoved||r.filesRemoved)console.log(`[worker] ${new Date().toISOString()} artwork cleanup: ${r.mediaRemoved} media, ${r.episodesRemoved} episodes, ${r.intentsRemoved} intents, ${r.dateEditsRemoved} date edits, ${r.filesRemoved} files`);
+   }catch(error){
+    artworkRetryAt=Date.now()+10*60*1000;
+    report('artwork cleanup',error);
+   }
   }
   try{await db.session.deleteMany({where:{expiresAt:{lt:new Date()}}});await db.oAuthAttempt.deleteMany({where:{expiresAt:{lt:new Date()}}});}catch(error){report('session cleanup',error);}
-  if(backedUp||Date.now()-lastWalCheck>3600000){
-   lastWalCheck=Date.now();
-   try{await maybeCheckpointWal(backedUp);}catch(error){report('wal checkpoint',error);}
+  if(Date.now()>=walRetryAt&&(backedUp||Date.now()-lastWalCheck>3600000)){
+   try{
+    await maybeCheckpointWal(backedUp);
+    lastWalCheck=Date.now();
+    walRetryAt=0;
+   }catch(error){
+    walRetryAt=Date.now()+10*60*1000;
+    report('wal checkpoint',error);
+   }
   }
  }finally{active=false;}
 }
 
 export function startWorker(){
- if(state.cinemaWorker||process.env.DISABLE_BACKGROUND_WORKER==='true')return;
+ if(state.cinemaWorker||process.env.DISABLE_BACKGROUND_WORKER==='true'||isArchiveMode())return;
  state.cinemaWorker=setInterval(()=>void runWorkerTick(),60000);state.cinemaWorker.unref();void runWorkerTick();
 }

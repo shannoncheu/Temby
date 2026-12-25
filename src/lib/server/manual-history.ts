@@ -67,7 +67,15 @@ export async function prepareManual(ownerId:string,input:Record<string,unknown>)
  }else if(existing&&!canReset){
   return intentView(existing);
  }
- const duplicateEvent=await db.watchEvent.findFirst({where:{ownerId,mediaId,episodeId:kind==='show'?episodeId:null,watchedAt:{gte:minStart,lt:minEnd}},select:{id:true}});
+ const duplicateEvent=await db.watchEvent.findFirst({
+  where:{
+   ownerId,
+   mediaId,
+   watchedAt:{gte:minStart,lt:minEnd},
+   ...(kind==='show'?{OR:[{episodeId},{episode:{showId:mediaId,season:season!,number:episode!}}]}:{episodeId:null}),
+  },
+  select:{id:true},
+ });
  if(duplicateEvent){
   return {id:duplicateEvent.id,kind:key.kind,mediaId,title:item.title,year:item.year,season,episode,watchedAt:watchedAt.toISOString(),timezone,status:'confirmed',errorCode:'ALREADY_EXISTS',sent:false,poster:posterUrl(mediaId,media.posterPath)};
  }
@@ -161,7 +169,7 @@ async function commitRemote(intent:ManualHistoryIntent,value:unknown,lease:Date|
   await tx.watchEvent.upsert({where:{id:row.event.id},create:{...row.event,ownerId:intent.ownerId},update:row.event});
   await tx.manualHistoryIntent.update({where:{id:intent.id},data:{status:'confirmed',remoteEventId:row.event.id,confirmedAt:new Date(),errorCode:intent.sentAt?null:'ALREADY_EXISTS',leaseExpiresAt:null}});
   // Preserve lastReconciledAt; clear stale pagination checkpoints and schedule an incremental check.
-  await tx.syncState.update({where:{ownerId:intent.ownerId},data:{lastCheckedAt:null,runId:null,completedPage:0,completedCount:0,expectedCount:null,mode:'recent',errorCode:null,status:'pending'}});
+  await tx.syncState.update({where:{ownerId:intent.ownerId},data:{lastCheckedAt:null,runId:null,completedPage:0,completedCount:0,expectedCount:null,mode:'recent',errorCode:null,status:'pending',dataVersion:{increment:1}}});
  });
 }
 // The only business POST. There is no caller-controlled URL, method, collection or arbitrary payload.
@@ -175,12 +183,15 @@ export async function confirmManual(ownerId:string,intentId:string,allowSend:boo
  if(await db.historyDateEdit.findFirst({where:{activeOwnerKey:ownerId}}))throw new Error('SYNC_BUSY');
  let intent=await db.manualHistoryIntent.findFirst({where:{id:intentId,ownerId}});if(!intent)throw new Error('INVALID_INPUT');
  if(intent.status==='confirmed')return intentView(intent);
- if(intent.leaseExpiresAt&&intent.leaseExpiresAt.getTime()>Date.now())return {...intentView(intent),inProgress:true};
+ if(intent.leaseExpiresAt&&intent.leaseExpiresAt.getTime()>Date.now()){
+  if(intent.status==='retryable'&&!intent.sentAt&&intent.errorCode==='TRAKT_HTTP_429')return intentView(intent);
+  return {...intentView(intent),inProgress:true};
+ }
  const preLockUpdatedAt=intent.updatedAt.getTime();
  if(allowSend&&!intent.sentAt&&['draft','retryable'].includes(intent.status)&&preLockUpdatedAt<Date.now()-30*60000)throw new Error('DRAFT_EXPIRED');
  let ownerLease=await acquireOwnerLease(ownerId,LEASE);
  if(!ownerLease)throw new Error('SYNC_BUSY');
- let sent=!!intent.sentAt,intentLease:Date|null=null,retryDelay=0;
+ let sent=!!intent.sentAt,intentLease:Date|null=null,retryDelay=0,initialStatus=intent.status;
  const leaseCtrl={
   getOwnerLease:()=>ownerLease,
   setOwnerLease:(d:Date)=>{ownerLease=d;},
@@ -190,10 +201,16 @@ export async function confirmManual(ownerId:string,intentId:string,allowSend:boo
  try{
   const newIntentLease=new Date(Date.now()+LEASE+randomInt(1000,10000));
   const acquired=await db.manualHistoryIntent.updateMany({where:{id:intentId,OR:[{leaseExpiresAt:null},{leaseExpiresAt:{lt:new Date()}}]},data:{leaseExpiresAt:newIntentLease}});
-  if(!acquired.count)return intentView(await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}}));
+  if(!acquired.count){
+   const current=await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}});
+   if(current.status==='retryable'&&!current.sentAt&&current.errorCode==='TRAKT_HTTP_429')return intentView(current);
+   return {...intentView(current),inProgress:true};
+  }
   intentLease=newIntentLease;
   intent=await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}});
+  initialStatus=intent.status;
   sent=!!intent.sentAt;
+  if(['rejected','superseded'].includes(intent.status))return intentView(intent);
   const profile=object(object((await ownerRead(ownerId,'/users/settings')).data).user),owner=await db.owner.findUniqueOrThrow({where:{id:ownerId}});
   if((string(object(profile.ids).uuid)||string(profile.uuid))!==owner.traktUserId)throw new Error('ACCOUNT_NOT_ALLOWED');
   // Check the remote item even when a previous response was lost or a draft was opened twice.
@@ -232,7 +249,7 @@ export async function confirmManual(ownerId:string,intentId:string,allowSend:boo
   const confirmed=await remoteMatch(ownerId,intent,leaseCtrl);
   if(confirmed){await commitRemote(intent,confirmed,ownerLease);}else throw new Error('AWAITING_REMOTE_CONFIRMATION');
  }catch(error){
-  if(error instanceof Error&&error.message==='DRAFT_EXPIRED')throw error;
+  if(error instanceof Error&&(error.message==='DRAFT_EXPIRED'||error.message==='WRITES_DISABLED'))throw error;
   if(error instanceof Error&&error.message==='SYNC_BUSY'){
    if(!sent)throw error;
    const current=await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}});
@@ -245,7 +262,20 @@ export async function confirmManual(ownerId:string,intentId:string,allowSend:boo
   const raw=error instanceof Error?error.message:'MANUAL_FAILED';
   if(sent&&raw!=='SYNC_BUSY'){try{const current=await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}});const found=await remoteMatch(ownerId,current,leaseCtrl);if(found){await commitRemote(current,found,ownerLease);return intentView(await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}}));}}catch{}}
   const safe=/^[A-Z][A-Z0-9_]{2,60}$/.test(raw)?raw:'MANUAL_FAILED';
-  await withOwnerLease(ownerId,ownerLease,tx=>tx.manualHistoryIntent.update({where:{id:intentId},data:{status:sent?'uncertain':'retryable',errorCode:safe}}));
+  if(!sent&&['rejected','superseded','confirmed'].includes(initialStatus)){
+   return intentView(await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}}));
+  }
+  const nextStatus=sent?'uncertain':(raw==='MANUAL_REJECTED'?'rejected':raw==='ACCOUNT_NOT_ALLOWED'&&initialStatus==='draft'?'draft':'retryable');
+  try{
+   await withOwnerLease(ownerId,ownerLease,tx=>tx.manualHistoryIntent.updateMany({where:{id:intentId,status:{notIn:['confirmed','rejected','superseded']}},data:{status:nextStatus,errorCode:safe}}));
+  }catch(leaseError){
+   if(leaseError instanceof Error&&leaseError.message==='SYNC_BUSY'){
+    if(!sent)throw leaseError;
+    const current=await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}});
+    return {...intentView(current),status:'uncertain',errorCode:'SYNC_BUSY'};
+   }
+   throw leaseError;
+  }
  }finally{
   if(intentLease)await db.manualHistoryIntent.updateMany({where:{id:intentId,leaseExpiresAt:intentLease},data:{leaseExpiresAt:retryDelay?new Date(Date.now()+retryDelay):null}});
   await releaseOwnerLease(ownerId,ownerLease);
@@ -261,21 +291,24 @@ export async function dismissUncertainManual(ownerId:string,intentId:string){
  const initial=await db.manualHistoryIntent.findFirst({where:{id:intentId,ownerId}});
  if(!initial)throw new Error('INVALID_INPUT');
  if(initial.status==='confirmed')return intentView(initial);
- if(initial.leaseExpiresAt&&initial.leaseExpiresAt.getTime()>Date.now())return {...intentView(initial),inProgress:true};
- try{
-  const checked=await confirmManual(ownerId,intentId,false);
-  if(checked.status==='confirmed'||checked.inProgress)return checked;
- }catch{}
- const current=await db.manualHistoryIntent.findFirst({where:{id:intentId,ownerId}});
- if(!current)throw new Error('INVALID_INPUT');
- if(current.status==='confirmed')return intentView(current);
- if(!current.sentAt&&['draft','retryable'].includes(current.status)){
-  const updated=await db.manualHistoryIntent.update({where:{id:intentId},data:{status:'rejected',errorCode:'ABANDONED_BY_USER'}});
-  return intentView(updated);
+ const isRateCooldown=initial.status==='retryable'&&!initial.sentAt&&initial.errorCode==='TRAKT_HTTP_429';
+ if(!isRateCooldown&&initial.leaseExpiresAt&&initial.leaseExpiresAt.getTime()>Date.now())return {...intentView(initial),inProgress:true};
+ if(!isRateCooldown){
+  try{
+   const checked=await confirmManual(ownerId,intentId,false);
+   if(checked.status==='confirmed'||checked.inProgress)return checked;
+  }catch{}
  }
- if(['sending','checking','uncertain'].includes(current.status)){
-  const updated=await db.manualHistoryIntent.update({where:{id:intentId},data:{status:'uncertain',errorCode:'UNCERTAIN_DISMISSED'}});
-  return intentView(updated);
- }
- return intentView(current);
+ const now=new Date();
+ const unsentUpdated=await db.manualHistoryIntent.updateMany({
+  where:{id:intentId,ownerId,sentAt:null,status:{in:['draft','retryable']},...(isRateCooldown?{}:{OR:[{leaseExpiresAt:null},{leaseExpiresAt:{lt:now}}]})},
+  data:{status:'rejected',errorCode:'ABANDONED_BY_USER',leaseExpiresAt:null},
+ });
+ if(unsentUpdated.count>0)return intentView(await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}}));
+ const uncertainUpdated=await db.manualHistoryIntent.updateMany({
+  where:{id:intentId,ownerId,status:{in:['sending','checking','uncertain']},OR:[{leaseExpiresAt:null},{leaseExpiresAt:{lt:now}}]},
+  data:{status:'uncertain',errorCode:'UNCERTAIN_DISMISSED'},
+ });
+ if(uncertainUpdated.count>0)return intentView(await db.manualHistoryIntent.findUniqueOrThrow({where:{id:intentId}}));
+ return intentView(await db.manualHistoryIntent.findFirstOrThrow({where:{id:intentId,ownerId}}));
 }

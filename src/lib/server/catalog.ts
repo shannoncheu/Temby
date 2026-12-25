@@ -16,7 +16,31 @@ export async function catalogItem(kind:'movie'|'show',raw:unknown):Promise<Catal
  if(posterPath&&/^[a-f0-9]{64}\.webp$/.test(posterPath)){const now=new Date();await utimes(join(dataDir(),'posters',posterPath),now,now).catch(()=>{});}
  const posters=object(item.images).poster;
  if(!posterPath&&Array.isArray(posters)&&typeof posters[0]==='string')try{posterPath=await cachePoster(posters[0]);}catch{}
- await db.media.upsert({where:{id:key},create:{id:key,kind:kind==='movie'?'movie':'episode',originalTitle:string(item.title)||'未知作品',year:integer(item.year),tmdbId:ids.tmdb==null?null:id(ids.tmdb),runtime:integer(item.runtime),description:string(item.overview)||null,posterPath},update:posterPath?{posterPath}:{}});
+ await db.$transaction(async tx => {
+  const current = await tx.media.findUnique({ where: { id: key }, select: { posterPath: true } });
+  if (!current) {
+   await tx.media.create({
+    data: {
+     id: key,
+     kind: kind === 'movie' ? 'movie' : 'episode',
+     originalTitle: string(item.title) || '未知作品',
+     year: integer(item.year),
+     tmdbId: ids.tmdb == null ? null : id(ids.tmdb),
+     runtime: integer(item.runtime),
+     description: string(item.overview) || null,
+     posterPath,
+    },
+   });
+   return;
+  }
+  if (posterPath && current.posterPath !== posterPath) {
+   await tx.media.update({ where: { id: key }, data: { posterPath } });
+   await tx.syncState.updateMany({
+    where: { owner: { OR: [{ events: { some: { mediaId: key } } }, { ticketStubs: { some: { mediaId: key } } }] } },
+    data: { dataVersion: { increment: 1 } },
+   });
+  }
+ });
  return {kind,id:traktId,title:cached?.chineseTitle||string(item.title)||'未知作品',year:integer(item.year),poster:posterUrl(key,posterPath)};
 }
 function searchPosterUrl(key:string,cachedPoster:string|null|undefined,raw:unknown){

@@ -43,6 +43,7 @@ model Media {
   episodes      Episode[]
   events        WatchEvent[]
   ticketStubs   TicketStub[]
+  @@index([metadataAt])
 }
 
 model Episode {
@@ -54,7 +55,7 @@ model Episode {
   runtime  Int?
   show     Media @relation(fields: [showId], references: [id])
   events   WatchEvent[]
-  @@unique([showId, season, number])
+  @@index([showId, season, number])
 }
 
 model WatchEvent {
@@ -70,7 +71,7 @@ model WatchEvent {
   owner     Owner @relation(fields: [ownerId], references: [id])
   media     Media @relation(fields: [mediaId], references: [id])
   episode   Episode? @relation(fields: [episodeId], references: [id])
-  @@index([ownerId, watchedAt])
+  @@index([ownerId, importedAt])
   @@index([ownerId, watchedAt, id])
   @@index([ownerId, mediaId, watchedAt])
   @@index([episodeId])
@@ -96,6 +97,8 @@ model SyncState {
   mode           String?
   rangeStart     String?
   capturedActivity String?
+  consecutiveFailures Int @default(0)
+  dataVersion    Int @default(0)
 }
 
 model Session {

@@ -14,6 +14,16 @@ const episodeBackoff = ((globalThis as unknown as { cinemaEpisodeBackoff?: Map<s
 const activeMetadataOwners = ((globalThis as unknown as { cinemaActiveMetadataOwners?: Set<string> }).cinemaActiveMetadataOwners ??= new Set());
 const posterInflights = ((globalThis as unknown as { cinemaPosterInflights?: Map<string, Promise<string>> }).cinemaPosterInflights ??= new Map());
 const EPISODE_MISSING_RUNTIME_COOLDOWN_MS = 7 * 86400000;
+const hasCjk = (s: string | null | undefined) => !!s && /[\u3400-\u9fff]/.test(s);
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number) {
+ if (map.has(key)) map.delete(key);
+ while (map.size >= maxSize) {
+  const oldest = map.keys().next().value;
+  if (oldest === undefined) break;
+  map.delete(oldest);
+ }
+ map.set(key, value);
+}
 function activeBackoffIds(map: Map<string, number>, now: number): string[] {
  const blocked: string[] = [];
  for (const [entryId, until] of map) {
@@ -65,17 +75,23 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
    const tmdbId=work.tmdbId || (object(data.ids).tmdb!=null?id(object(data.ids).tmdb):null);
    const images=object(data.images),posters=Array.isArray(images.poster)?images.poster:[];
    let chineseTitle:string|null=work.chineseTitle,description=work.description||string(data.overview)||null,poster=typeof posters[0]==='string'?posters[0]:'',runtime=typeof data.runtime==='number'&&data.runtime>0?data.runtime:null;
-   if(!chineseTitle||!work.description){
+   if(!chineseTitle||!hasCjk(work.description)){
     try{const translations=(await ownerRead(ownerId,`${path}/translations/zh`)).data;if(Array.isArray(translations)){const t=object(translations.find(t=>object(t).country==='cn')||translations[0]);chineseTitle=string(t.title)||chineseTitle;description=string(t.overview)||description;}}catch(error){if(error instanceof TraktError&&[401,429].includes(error.status))throw error;}
    }
    let airedEpisodes=integer(data.aired_episodes);
-   if(process.env.TMDB_READ_ACCESS_TOKEN&&tmdbId&&(!chineseTitle||(!work.posterPath&&!poster)||!description||!runtime)){
-    const response=await fetch(`https://api.themoviedb.org/3/${work.kind==='movie'?'movie':'tv'}/${encodeURIComponent(tmdbId)}?language=zh-CN`,{headers:{Authorization:`Bearer ${process.env.TMDB_READ_ACCESS_TOKEN}`},cache:'no-store',signal:AbortSignal.timeout(20000),redirect:'error'});
-    if(response.ok){const tmdb=object(await response.json());chineseTitle=chineseTitle||string(tmdb.title)||string(tmdb.name)||null;description=description||string(tmdb.overview)||null;
-     if(!work.posterPath&&!poster&&/^\/[a-zA-Z0-9_.-]+$/.test(string(tmdb.poster_path)))poster=`https://image.tmdb.org/t/p/w500${tmdb.poster_path}`;
-     if(!runtime&&work.kind==='movie'&&typeof tmdb.runtime==='number'&&tmdb.runtime>0)runtime=tmdb.runtime;
-     // Do not use total planned TMDB episode counts as an aired-progress denominator.
-    }
+   if(process.env.TMDB_READ_ACCESS_TOKEN&&tmdbId&&(!chineseTitle||(!work.posterPath&&!poster)||!hasCjk(description)||!runtime)){
+    try{
+     const response=await fetch(`https://api.themoviedb.org/3/${work.kind==='movie'?'movie':'tv'}/${encodeURIComponent(tmdbId)}?language=zh-CN`,{headers:{Authorization:`Bearer ${process.env.TMDB_READ_ACCESS_TOKEN}`},cache:'no-store',signal:AbortSignal.timeout(20000),redirect:'error'});
+     if(response.ok){
+      const tmdb=object(await response.json());
+      const tmdbOverview=string(tmdb.overview).trim();
+      chineseTitle=chineseTitle||string(tmdb.title)||string(tmdb.name)||null;
+      if(tmdbOverview&&(!description||!hasCjk(description)))description=tmdbOverview;
+      if(!work.posterPath&&!poster&&/^\/[a-zA-Z0-9_.-]+$/.test(string(tmdb.poster_path)))poster=`https://image.tmdb.org/t/p/w500${tmdb.poster_path}`;
+      if(!runtime&&work.kind==='movie'&&typeof tmdb.runtime==='number'&&tmdb.runtime>0)runtime=tmdb.runtime;
+      // Do not use total planned TMDB episode counts as an aired-progress denominator.
+     }
+    }catch(err){console.warn(`[metadata] ${new Date().toISOString()} tmdb fetch: ${safeError(err)}`);}
    }
    let posterPath=work.posterPath,posterDownloadFailed=false;
    if(!posterPath&&poster){
@@ -86,8 +102,8 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
    if(posterDownloadFailed){
     const fails=(mediaPosterFailures.get(work.id)??0)+1;
     if(fails<3){
-     mediaPosterFailures.set(work.id,fails);
-     mediaBackoff.set(work.id,Date.now()+3600000);
+     setBounded(mediaPosterFailures,work.id,fails,2000);
+     setBounded(mediaBackoff,work.id,Date.now()+3600000,10000);
      nextMetadataAt=work.metadataAt;
     }else{
      mediaPosterFailures.delete(work.id);
@@ -98,12 +114,36 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
     mediaBackoff.delete(work.id);
    }
    // A transient translation/TMDB failure must not erase values obtained by an earlier refresh.
-   await db.media.update({where:{id:work.id},data:{originalTitle:string(data.title)||work.originalTitle,year:integer(data.year)??work.year,tmdbId,chineseTitle:chineseTitle??work.chineseTitle,description:description??work.description,runtime:runtime??work.runtime,rating:typeof data.rating==='number'&&Number(data.votes)>0?data.rating:work.rating,airedEpisodes:airedEpisodes??work.airedEpisodes,posterPath,metadataAt:nextMetadataAt}});
+   const nextOriginalTitle=string(data.title)||work.originalTitle;
+   const nextYear=integer(data.year)??work.year;
+   const nextChineseTitle=chineseTitle??work.chineseTitle;
+   const nextDescription=description??work.description;
+   const nextRuntime=runtime??work.runtime;
+   const nextRating=typeof data.rating==='number'&&Number(data.votes)>0?data.rating:work.rating;
+   const nextAiredEpisodes=airedEpisodes??work.airedEpisodes;
+   const archiveChanged=
+    nextOriginalTitle!==work.originalTitle||
+    nextYear!==work.year||
+    nextChineseTitle!==work.chineseTitle||
+    nextDescription!==work.description||
+    nextRuntime!==work.runtime||
+    nextRating!==work.rating||
+    nextAiredEpisodes!==work.airedEpisodes||
+    posterPath!==work.posterPath;
+   await db.$transaction(async tx=>{
+    await tx.media.update({where:{id:work.id},data:{originalTitle:nextOriginalTitle,year:nextYear,tmdbId,chineseTitle:nextChineseTitle,description:nextDescription,runtime:nextRuntime,rating:nextRating,airedEpisodes:nextAiredEpisodes,posterPath,metadataAt:nextMetadataAt}});
+    if(archiveChanged){
+     await tx.syncState.updateMany({
+      where:{owner:{OR:[{events:{some:{mediaId:work.id}}},{ticketStubs:{some:{mediaId:work.id}}}]}},
+      data:{dataVersion:{increment:1}},
+     });
+    }
+   });
   }catch(error){
    if(error instanceof TraktError&&[401,429].includes(error.status))break;
    const is404=error instanceof TraktError&&error.status===404;
    // Back off failing items so broken/404 works do not permanently occupy the head of the queue.
-   mediaBackoff.set(work.id,Date.now()+(is404?24:1)*3600000);
+   setBounded(mediaBackoff,work.id,Date.now()+(is404?24:1)*3600000,10000);
    if(is404){await db.media.update({where:{id:work.id},data:{metadataAt:work.kind==='movie'?new Date(Date.now()-29*86400000):new Date()}}).catch(()=>{});}
    console.warn(`[metadata] ${new Date().toISOString()} item skipped: ${safeError(error)}`);
   }
@@ -115,23 +155,37 @@ export async function hydrateMetadata(ownerId:string,limit=12,refreshShows=false
  let episodes=await db.episode.findMany({where:{...baseWhere,...(state?.metadataCursor?{id:{gt:state.metadataCursor}}:{})},orderBy:{id:'asc'},take:limit});
  if(!episodes.length&&state?.metadataCursor)episodes=await db.episode.findMany({where:baseWhere,orderBy:{id:'asc'},take:limit});
  for(const episode of episodes){
+  let epData:{runtime:number;title:string|null}|null=null;
   try{
    const data=object((await ownerRead(ownerId,`/shows/${episode.showId.split(':')[1]}/seasons/${episode.season}/episodes/${episode.number}`,{extended:'full'})).data);
    if(typeof data.runtime==='number'&&data.runtime>0){
-    await db.episode.update({where:{id:episode.id},data:{runtime:data.runtime,title:string(data.title)||episode.title}});
+    epData={runtime:data.runtime,title:string(data.title)||episode.title};
     episodeBackoff.delete(episode.id);
    }else{
     // Trakt explicitly returned no positive runtime: cool down for 7 days instead of re-querying every 15 minutes.
-    episodeBackoff.set(episode.id,Date.now()+EPISODE_MISSING_RUNTIME_COOLDOWN_MS);
+    setBounded(episodeBackoff,episode.id,Date.now()+EPISODE_MISSING_RUNTIME_COOLDOWN_MS,10000);
    }
   }catch(error){
    if(error instanceof TraktError&&[401,429].includes(error.status))break;
    const is404=error instanceof TraktError&&error.status===404;
-   episodeBackoff.set(episode.id,Date.now()+(is404?24:1)*3600000);
+   setBounded(episodeBackoff,episode.id,Date.now()+(is404?24:1)*3600000,10000);
    console.warn(`[metadata] ${new Date().toISOString()} episode skipped: ${safeError(error)}`);
   }
-  // Advance even when an episode fails or has no runtime, so it cannot starve later episodes.
-  await db.syncState.upsert({where:{ownerId},create:{ownerId,metadataCursor:episode.id},update:{metadataCursor:episode.id}});
+  // Advance cursor atomically with any episode update so cache invalidation cannot drift on failure.
+  await db.$transaction(async tx=>{
+   const epArchiveChanged=!!epData&&epData.runtime!==episode.runtime;
+   const epChanged=!!epData&&(epArchiveChanged||epData.title!==episode.title);
+   if(epChanged&&epData){
+    await tx.episode.update({where:{id:episode.id},data:epData});
+   }
+   await tx.syncState.upsert({where:{ownerId},create:{ownerId,metadataCursor:episode.id},update:{metadataCursor:episode.id}});
+   if(epArchiveChanged){
+    await tx.syncState.updateMany({
+     where:{owner:{events:{some:{episodeId:episode.id}}}},
+     data:{dataVersion:{increment:1}},
+    });
+   }
+  });
  }
  }finally{
   activeMetadataOwners.delete(ownerId);

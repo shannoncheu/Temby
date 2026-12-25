@@ -1,10 +1,20 @@
 import { DatabaseSync, backup } from 'node:sqlite';
+import { createReadStream } from 'node:fs';
 import { mkdir, readFile, writeFile, rename, copyFile, stat, chmod, rm, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { dataDir } from './files';
 import { sqliteFilePath } from './config';
 const isEnoent=(err:unknown)=>!!err&&typeof err==='object'&&'code' in err&&err.code==='ENOENT';
+function sha256File(filePath:string):Promise<string>{
+ return new Promise((resolve,reject)=>{
+  const hash=createHash('sha256');
+  const stream=createReadStream(filePath);
+  stream.on('data',chunk=>hash.update(chunk));
+  stream.on('error',reject);
+  stream.on('end',()=>resolve(hash.digest('hex')));
+ });
+}
 export async function createBackup(databasePath:string,sourceData:string,destination:string){
  const name=new Date().toISOString().replace(/[:.]/g,'-')+'-'+randomUUID().slice(0,8),temp=join(destination,'.pending-'+name),final=join(destination,name);
  await mkdir(temp,{recursive:true,mode:0o700});
@@ -47,7 +57,7 @@ export async function createBackup(databasePath:string,sourceData:string,destina
     files.push('tickets/'+masterFile);
    }catch(err){if(!isEnoent(err))throw err;}
   }
-  const hashes:Record<string,string>={};for(const file of files)hashes[file]=createHash('sha256').update(await readFile(join(temp,file))).digest('hex');
+  const hashes:Record<string,string>={};for(const file of files)hashes[file]=await sha256File(join(temp,file));
   await writeFile(join(temp,'manifest.json'),JSON.stringify({version:1,createdAt:new Date().toISOString(),hashes,...(missing.length?{missing}:{})},null,2),{mode:0o600});
   await rename(temp,final);return final;
  }catch(error){await rm(temp,{recursive:true,force:true});throw error;}
@@ -57,7 +67,7 @@ export async function verifyBackup(folder:string){
  if(manifest.version!==1||!manifest.hashes['cinema.db'])throw new Error('BACKUP_MANIFEST_INVALID');
  for(const [name,expected]of Object.entries(manifest.hashes)){
   if(name!=='cinema.db'&&!/^(avatars\/[a-f0-9-]{36}\.webp|tickets\/[a-f0-9-]{36}(?:\.orig)?\.webp)$/.test(name))throw new Error('BACKUP_PATH_INVALID');
-  if(createHash('sha256').update(await readFile(join(folder,name))).digest('hex')!==expected)throw new Error('BACKUP_CHECKSUM_FAILED');
+  if((await sha256File(join(folder,name)))!==expected)throw new Error('BACKUP_CHECKSUM_FAILED');
  }
  const snapshot=new DatabaseSync(join(folder,'cinema.db'),{readOnly:true});
  const missingSet=new Set<string>(Array.isArray(manifest.missing)?manifest.missing:[]);

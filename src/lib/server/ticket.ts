@@ -105,59 +105,103 @@ function otsuThreshold(values: Float32Array): number {
   return min + (bestBin / (bins - 1)) * range;
 }
 
-function dilateMask(src: Uint8Array, w: number, h: number, rx: number, ry: number): Uint8Array {
-  const horiz = new Uint8Array(w * h);
+export function dilateMask(src: Uint8Array, w: number, h: number, rx: number, ry: number): Uint8Array {
+  const n = w * h;
+  if (n === 0) return new Uint8Array(0);
+  const horiz = new Uint8Array(n);
+  const xInitEnd = Math.min(w - 1, rx);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let sum = 0;
+    for (let xx = 0; xx <= xInitEnd; xx++) {
+      if (src[row + xx]) sum++;
+    }
+    for (let x = 0; x < w; x++) {
+      horiz[row + x] = sum > 0 ? 1 : 0;
+      const outX = x - rx;
+      if (outX >= 0 && src[row + outX]) sum--;
+      const inX = x + 1 + rx;
+      if (inX < w && src[row + inX]) sum++;
+    }
+  }
+  const out = new Uint8Array(n);
+  const colSum = new Int32Array(w);
+  const yInitEnd = Math.min(h - 1, ry);
+  for (let yy = 0; yy <= yInitEnd; yy++) {
+    const row = yy * w;
+    for (let x = 0; x < w; x++) {
+      if (horiz[row + x]) colSum[x]++;
+    }
+  }
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
-      let on = 0;
-      const xStart = Math.max(0, x - rx);
-      const xEnd = Math.min(w - 1, x + rx);
-      for (let xx = xStart; xx <= xEnd; xx++) {
-        if (src[row + xx]) { on = 1; break; }
-      }
-      horiz[row + x] = on;
+      out[row + x] = colSum[x] > 0 ? 1 : 0;
     }
-  }
-  const out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const yStart = Math.max(0, y - ry);
-    const yEnd = Math.min(h - 1, y + ry);
-    for (let x = 0; x < w; x++) {
-      let on = 0;
-      for (let yy = yStart; yy <= yEnd; yy++) {
-        if (horiz[yy * w + x]) { on = 1; break; }
+    const outY = y - ry;
+    if (outY >= 0) {
+      const outRow = outY * w;
+      for (let x = 0; x < w; x++) {
+        if (horiz[outRow + x]) colSum[x]--;
       }
-      out[y * w + x] = on;
+    }
+    const inY = y + 1 + ry;
+    if (inY < h) {
+      const inRow = inY * w;
+      for (let x = 0; x < w; x++) {
+        if (horiz[inRow + x]) colSum[x]++;
+      }
     }
   }
   return out;
 }
 
-function erodeMask(src: Uint8Array, w: number, h: number, rx: number, ry: number): Uint8Array {
-  const horiz = new Uint8Array(w * h);
+export function erodeMask(src: Uint8Array, w: number, h: number, rx: number, ry: number): Uint8Array {
+  const n = w * h;
+  if (n === 0) return new Uint8Array(0);
+  const horiz = new Uint8Array(n);
+  const xInitEnd = Math.min(w - 1, rx);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let zeros = 0;
+    for (let xx = 0; xx <= xInitEnd; xx++) {
+      if (!src[row + xx]) zeros++;
+    }
+    for (let x = 0; x < w; x++) {
+      horiz[row + x] = zeros === 0 ? 1 : 0;
+      const outX = x - rx;
+      if (outX >= 0 && !src[row + outX]) zeros--;
+      const inX = x + 1 + rx;
+      if (inX < w && !src[row + inX]) zeros++;
+    }
+  }
+  const out = new Uint8Array(n);
+  const colZeros = new Int32Array(w);
+  const yInitEnd = Math.min(h - 1, ry);
+  for (let yy = 0; yy <= yInitEnd; yy++) {
+    const row = yy * w;
+    for (let x = 0; x < w; x++) {
+      if (!horiz[row + x]) colZeros[x]++;
+    }
+  }
   for (let y = 0; y < h; y++) {
     const row = y * w;
     for (let x = 0; x < w; x++) {
-      let on = 1;
-      const xStart = Math.max(0, x - rx);
-      const xEnd = Math.min(w - 1, x + rx);
-      for (let xx = xStart; xx <= xEnd; xx++) {
-        if (!src[row + xx]) { on = 0; break; }
-      }
-      horiz[row + x] = on;
+      out[row + x] = colZeros[x] === 0 ? 1 : 0;
     }
-  }
-  const out = new Uint8Array(w * h);
-  for (let y = 0; y < h; y++) {
-    const yStart = Math.max(0, y - ry);
-    const yEnd = Math.min(h - 1, y + ry);
-    for (let x = 0; x < w; x++) {
-      let on = 1;
-      for (let yy = yStart; yy <= yEnd; yy++) {
-        if (!horiz[yy * w + x]) { on = 0; break; }
+    const outY = y - ry;
+    if (outY >= 0) {
+      const outRow = outY * w;
+      for (let x = 0; x < w; x++) {
+        if (!horiz[outRow + x]) colZeros[x]--;
       }
-      out[y * w + x] = on;
+    }
+    const inY = y + 1 + ry;
+    if (inY < h) {
+      const inRow = inY * w;
+      for (let x = 0; x < w; x++) {
+        if (!horiz[inRow + x]) colZeros[x]++;
+      }
     }
   }
   return out;
@@ -255,11 +299,16 @@ async function segmentTicket(rawInput: Buffer, rawOpts: { width: number; height:
   // Estimate tilt angle using central moments of the largest paper component
   let sumX = 0;
   let sumY = 0;
+  const rowCounts = new Int32Array(h);
+  const colCounts = new Int32Array(w);
   for (let y = 0; y < h; y++) {
+    const row = y * w;
     for (let x = 0; x < w; x++) {
-      if (mask[y * w + x]) {
+      if (mask[row + x]) {
         sumX += x;
         sumY += y;
+        rowCounts[y]++;
+        colCounts[x]++;
       }
     }
   }
@@ -269,10 +318,11 @@ async function segmentTicket(rawInput: Buffer, rawOpts: { width: number; height:
   let mu02 = 0;
   let mu11 = 0;
   for (let y = 0; y < h; y++) {
+    const row = y * w;
+    const dy = y - cy;
     for (let x = 0; x < w; x++) {
-      if (mask[y * w + x]) {
+      if (mask[row + x]) {
         const dx = x - cx;
-        const dy = y - cy;
         mu20 += dx * dx;
         mu02 += dy * dy;
         mu11 += dx * dy;
@@ -285,17 +335,7 @@ async function segmentTicket(rawInput: Buffer, rawOpts: { width: number; height:
   while (angleDeg > 45) angleDeg -= 90;
   while (angleDeg < -45) angleDeg += 90;
 
-  // Tight bounding box using 20% of peak row/col density so slanted corners don't leave excess desk
-  const rowCounts = new Int32Array(h);
-  const colCounts = new Int32Array(w);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      if (mask[y * w + x]) {
-        rowCounts[y]++;
-        colCounts[x]++;
-      }
-    }
-  }
+  // Tight bounding box using 12% of peak row/col density so slanted corners don't leave excess desk
   const maxRow = maxOf(rowCounts);
   const maxCol = maxOf(colCounts);
   const rowThresh = Math.max(3, Math.floor(maxRow * 0.12));
@@ -359,8 +399,10 @@ export async function ticketImage(input: Buffer, mime: string) {
         .removeAlpha()
         .raw()
         .toBuffer({ resolveWithObject: true });
-      let workingData = base.data;
-      let rawOpts = { width: base.info.width, height: base.info.height, channels: 3 as const };
+      const baseData = base.data;
+      const baseOpts = { width: base.info.width, height: base.info.height, channels: 3 as const };
+      let workingData: Buffer | null = baseData;
+      let rawOpts = baseOpts;
       let autoCropped = false;
       let finalPipeline: Sharp | null = null;
 
@@ -374,17 +416,23 @@ export async function ticketImage(input: Buffer, mime: string) {
             .removeAlpha()
             .raw()
             .toBuffer({ resolveWithObject: true });
-          workingData = rotated.data;
-          rawOpts = { width: rotated.info.width, height: rotated.info.height, channels: 3 as const };
-          const secondPass = await segmentTicket(workingData, rawOpts);
-          finalPipeline = sharp(workingData, { raw: rawOpts, ...LIMIT_OPTS });
-          if (secondPass) finalPipeline = finalPipeline.extract(secondPass.box);
+          const rotatedData = rotated.data;
+          const rotatedOpts = { width: rotated.info.width, height: rotated.info.height, channels: 3 as const };
+          const secondPass = await segmentTicket(rotatedData, rotatedOpts);
+          if (secondPass) {
+            workingData = null;
+            finalPipeline = sharp(rotatedData, { raw: rotatedOpts, ...LIMIT_OPTS }).extract(secondPass.box);
+          } else {
+            // Avoid saving dark rotation filler triangles when post-rotation segmentation fails.
+            finalPipeline = sharp(baseData, { raw: baseOpts, ...LIMIT_OPTS }).extract(firstPass.box);
+          }
         } else {
-          finalPipeline = sharp(workingData, { raw: rawOpts, ...LIMIT_OPTS }).extract(firstPass.box);
+          finalPipeline = sharp(baseData, { raw: baseOpts, ...LIMIT_OPTS }).extract(firstPass.box);
         }
       } else {
-        finalPipeline = sharp(workingData, { raw: rawOpts, ...LIMIT_OPTS });
+        finalPipeline = sharp(baseData, { raw: baseOpts, ...LIMIT_OPTS });
       }
+      workingData = null;
 
       const resized = finalPipeline.resize({ width: 1080, height: 1080, fit: 'inside', withoutEnlargement: true });
       const [masterBuffer, buffer] = await Promise.all([
